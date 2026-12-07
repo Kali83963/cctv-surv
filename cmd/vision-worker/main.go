@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"campusvision/internal/bus"
 	"campusvision/internal/config"
 	"campusvision/internal/events"
+	"campusvision/internal/infer"
 	"campusvision/internal/pipeline"
 	"campusvision/internal/sim"
 	"campusvision/internal/store"
@@ -44,6 +46,9 @@ type options struct {
 	replay    bool
 	replaySpd float64
 	format    events.Format
+	// realDetect: an inference server is configured, so real cameras with a stream run the
+	// detector (SPEC-010) and own grid cells.
+	realDetect bool
 }
 
 func main() {
@@ -103,7 +108,11 @@ func main() {
 	}
 
 	if o.replay {
-		for _, f := range waitForFloors(ctx, st, o) {
+		floors, _ := waitForFloors(ctx, st, o)
+		for _, f := range floors {
+			if len(f.Cameras) == 0 {
+				continue
+			}
 			if err := runReplay(ctx, st, js, f, o); err != nil {
 				fatal("replay", err)
 			}
@@ -112,16 +121,43 @@ func main() {
 	}
 
 	var wg sync.WaitGroup
-	// Real cameras: ingest through the relay and report health. REQ-009-6
+	// Real cameras: ingest through the relay and report health (REQ-009-6); with an inference
+	// server, also decode → detect → track → publish (REQ-010-3).
+	var ing *ingest
 	if relayURL := config.Env("RELAY_RTSP_URL", "rtsp://localhost:8554"); relayURL != "off" {
+		ing = newIngest(st, relayURL)
+		if addr := config.Env("INFER_URL", ""); addr != "" && addr != "off" {
+			icfg := infer.DefaultConfig()
+			icfg.Model = config.Env("INFER_MODEL", icfg.Model)
+			if v, err := strconv.ParseFloat(config.Env("DETECT_MIN_SCORE", ""), 64); err == nil {
+				icfg.MinScore = v
+			}
+			client, err := infer.Dial(addr, icfg)
+			if err != nil {
+				fatal("inference client", err)
+			}
+			defer client.Close()
+			ing.det = &detectEnv{client: client, cfg: icfg, publish: func(ctx context.Context, b events.DetectionBatch) error {
+				_, err := publish(ctx, js, o.format, []events.DetectionBatch{b})
+				return err
+			}}
+			o.realDetect = true
+			slog.Info("real-camera detection enabled", "infer", addr, "model", icfg.Model, "min_score", icfg.MinScore)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			newIngest(st, relayURL).run(ctx)
+			ing.run(ctx)
 		}()
 	}
-	floors := waitForFloors(ctx, st, o)
+	floors, targets := waitForFloors(ctx, st, o)
+	if ing != nil {
+		ing.setTargets(targets)
+	}
 	for _, f := range floors {
+		if len(f.Cameras) == 0 {
+			continue // real cameras only: driven by ingest
+		}
 		wg.Add(1)
 		go func(f *pipeline.Floor) {
 			defer wg.Done()
@@ -132,38 +168,39 @@ func main() {
 	slog.Info("vision-worker stopped")
 }
 
-// waitForFloors loads floors with simulated cameras, retrying until some exist (the stack may still be seeding).
-func waitForFloors(ctx context.Context, st *store.Store, o options) []*pipeline.Floor {
+// waitForFloors loads floors with detecting cameras, retrying until some exist (the stack may still be seeding).
+func waitForFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, map[string]detectTarget) {
 	for {
-		floors, err := loadFloors(ctx, st, o)
+		floors, targets, err := loadFloors(ctx, st, o)
 		if err != nil {
 			slog.Warn("loading floors", "err", err)
 		} else if len(floors) > 0 {
-			return floors
+			return floors, targets
 		} else {
-			slog.Info("no floors with simulated cameras yet; waiting (run tools/seed)")
+			slog.Info("no floors with detecting cameras yet; waiting (run tools/seed)")
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return nil, nil
 		case <-time.After(5 * time.Second):
 		}
 	}
 }
 
-func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, error) {
+func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, map[string]detectTarget, error) {
+	targets := map[string]detectTarget{}
 	ids := []string{o.floor}
 	if o.floor == "" {
 		var err error
 		if ids, err = st.ListFloorIDs(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var out []*pipeline.Floor
 	for i, id := range ids {
 		fl, err := st.GetFloor(ctx, id)
 		if err != nil {
-			return nil, fmt.Errorf("floor %s: %w", id, err)
+			return nil, nil, fmt.Errorf("floor %s: %w", id, err)
 		}
 		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, Grid: fl.Grid()}
 		for _, z := range fl.Zones {
@@ -173,25 +210,28 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 			spec.Cameras = append(spec.Cameras, pipeline.CameraSpec{
 				ID: c.ID, H: c.Homography, Pos: c.Position, FOV: c.FOVPolygons(), MaxRange: c.MaxRangeM,
 				ImageW: c.ImageW, ImageH: c.ImageH, Pose: c.Pose, Simulated: c.Simulated,
+				RealDetector: o.realDetect && !c.Simulated && c.StreamURL != "",
 			})
-		}
-		if len(spec.Zones) == 0 {
-			continue
 		}
 		f, err := pipeline.NewSimFloor(spec, o.seed+int64(i)*1000, o.scale, sim.DefaultNoise())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(f.Skipped) > 0 {
-			slog.Info("cameras without a detector yet (ingest only until SPEC-010)", "floor", id, "cameras", f.Skipped)
+			slog.Info("cameras without a detector (health only)", "floor", id, "cameras", f.Skipped)
 		}
-		if len(f.Cameras) == 0 {
+		if len(f.Cameras) == 0 && len(f.Real) == 0 {
 			continue
 		}
-		slog.Info("floor ready", "floor", id, "cameras", len(f.Cameras), "owned_cells", f.Own.CoveredCells())
+		for _, c := range fl.Cameras {
+			if cam, ok := f.Real[c.ID]; ok {
+				targets[c.ID] = detectTarget{siteID: fl.SiteID, floorID: fl.ID, cam: cam, imageW: c.ImageW, imageH: c.ImageH, fps: c.AnalyticsFPS}
+			}
+		}
+		slog.Info("floor ready", "floor", id, "simulated", len(f.Cameras), "real", len(f.Real), "owned_cells", f.Own.CoveredCells())
 		out = append(out, f)
 	}
-	return out, nil
+	return out, targets, nil
 }
 
 // eventMsg wraps an encoded event with its Content-Type header. REQ-007-3

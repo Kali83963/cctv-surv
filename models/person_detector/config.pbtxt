@@ -1,0 +1,18 @@
+# Triton model configuration (production, ADR-013). OpenVINO Model Server (dev, ADR-015)
+# ignores this file and serves models/person_detector/1/model.onnx directly.
+# D-FINE-S COCO, exported with its postprocessor (ADR-012). For the L4, convert to a TensorRT
+# FP16 plan with trtexec and switch the platform to tensorrt_plan (SPEC-011).
+name: "person_detector"
+platform: "onnxruntime_onnx"
+max_batch_size: 8
+input [
+  { name: "images" data_type: TYPE_FP32 dims: [ 3, 640, 640 ] },
+  { name: "orig_target_sizes" data_type: TYPE_INT64 dims: [ 2 ] }
+]
+output [
+  { name: "labels" data_type: TYPE_INT64 dims: [ 300 ] },
+  { name: "boxes" data_type: TYPE_FP32 dims: [ 300, 4 ] },
+  { name: "scores" data_type: TYPE_FP32 dims: [ 300 ] }
+]
+# Batch frames from many cameras into one GPU call (plan §7).
+dynamic_batching { max_queue_delay_microseconds: 5000 }

@@ -6,3 +6,7 @@
 .env.*
 .idea/
 .vscode/
+
+# Exported model weights (scripts/export-model.sh)
+models/**/*.onnx
+models/**/*.plan

@@ -1,10 +1,16 @@
-# buf configuration (SPEC-007 REQ-007-1). Run through scripts/gen-proto.sh (Docker, no local toolchain).
+# buf configuration (SPEC-007 REQ-007-1, SPEC-010 REQ-010-2). Run through scripts/gen-proto.sh
+# (Docker, no local toolchain).
 version: v2
 modules:
   - path: api/proto
+  # Vendored KServe v2 / Open Inference Protocol (Apache-2.0), unmodified; implemented by
+  # Triton and OpenVINO Model Server. Not ours to lint.
+  - path: api/third_party/kserve
 lint:
   use:
     - STANDARD
+  ignore:
+    - api/third_party/kserve/inference/open_inference_grpc.proto
 breaking:
   use:
     - FILE

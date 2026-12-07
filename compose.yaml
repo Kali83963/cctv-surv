@@ -26,8 +26,18 @@ services:
   # RTSP relay (SPEC-009, ADR-009): pulls each camera once; analytics and later recording read from it.
   mediamtx:
     image: bluenviron/mediamtx:1-ffmpeg
-    volumes: ["./deploy/mediamtx/mediamtx.yml:/mediamtx.yml:ro"]
+    volumes: ["./deploy/mediamtx/mediamtx.yml:/mediamtx.yml:ro", "clips:/clips:ro"]
     ports: ["8554:8554", "9997:9997"]
+
+  # Person detector over the KServe v2 gRPC API (SPEC-010). Dev: OpenVINO Model Server on CPU
+  # (ADR-015); production: Triton on the L4 (ADR-013), same protocol and model repository.
+  # Needs models/person_detector/1/model.onnx (scripts/export-model.sh).
+  inference:
+    image: openvino/model_server:2026.0
+    command: ["--model_name", "person_detector", "--model_path", "/models/person_detector",
+              "--port", "9000", "--rest_port", "8000", "--log_level", "INFO"]
+    volumes: ["./models:/models:ro"]
+    ports: ["9000:9000"]
 
   # ---- application services (profile "app") ----
   api-gateway:
@@ -56,10 +66,13 @@ services:
 
   vision-worker:
     profiles: [app]
-    build: { context: ., args: { SERVICE: vision-worker } }
-    environment: *appenv
-    depends_on: [analytics-aggregator]
+    build: { context: ., target: vision-worker } # cgo + FFmpeg image (ADR-014)
+    environment:
+      <<: *appenv
+      INFER_URL: inference:9000 # real-camera detection (SPEC-010); "off" for health only
+    depends_on: [analytics-aggregator, inference]
 
 volumes:
   pgdata: {}
   natsdata: {}
+  clips: {} # test footage for synthetic cameras (README: "Pedestrian test camera"); never committed

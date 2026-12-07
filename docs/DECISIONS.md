@@ -106,6 +106,11 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - The 300-query DETR decoder caps detections per frame at 300, far above one camera's crowd.
   - Accuracy on overhead CCTV angles must be measured on campus footage (SPEC-011). Fine-tuning uses our own labelled footage (plan §7.4), never non-commercial datasets.
   - Before production, read the repos' LICENSE files and record the exact checkpoint hashes here.
+  - **Artifacts used (2026-12-07):**
+    - D-FINE repo commit `956d1709314c2c6a4df6f34de232054578a7449f`.
+    - `dfine_s_coco.pth` from the D-FINE `dfinev1.0` release: sha256 `48a6c8cc43eb57186843f752e2e8461ddd3326e0d3c575e71e6e960844683e89`.
+    - Exported `model.onnx` (opset 16, TorchScript exporter, dynamic batch): sha256 `e44a19d026ad66f2fbf883da2dab05fe4f04069b1a12a81a9701d88596a97ec8`. Re-exporting can change this hash; the checkpoint hash is the one that matters.
+    - The DEIM-trained D-FINE-S checkpoint (49.0 AP) is not used yet. The D-FINE release checkpoint (48.5 AP) has the same architecture and export path. Switching is a weights swap, to be decided in SPEC-011 by accuracy on campus footage.
 
 ## ADR-013: Pilot inference hardware is an NVIDIA L4 server; Jetson Orin for remote buildings later
 - **Date:** 2026-12-07 · **Status:** Accepted (decision D2 in SPEC-010)
@@ -131,3 +136,17 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Consequences:**
   - vision-worker gets its own Dockerfile stage with FFmpeg shared libraries, so the image is larger.
   - DeepStream remains the scale-out option (plan §3 note) behind the same `Detector` interface.
+
+## ADR-015: OpenVINO Model Server in dev, Triton in production, via the KServe v2 gRPC protocol
+- **Date:** 2026-12-07 · **Status:** Accepted (the user chose it). This amends ADR-013's "Triton on CPU in dev".
+- **Context:**
+  - The official Triton container (`nvcr.io/nvidia/tritonserver:*-py3`) is several GB compressed. It is built for GPUs, and the dev host has none.
+  - OpenVINO Model Server (`openvino/model_server`, about 215 MB) serves ONNX on CPU. It implements the same KServe v2 / Open Inference Protocol gRPC API (`inference.GRPCInferenceService`) as Triton.
+- **Decision:**
+  - The Go client (`internal/infer`) is written against the vendored KServe v2 proto (`api/third_party/kserve`, Apache-2.0, unmodified).
+  - Dev runs OVMS `2026.0` on the compose service `inference:9000`. Production runs Triton on the L4.
+  - Both read the same model repository (`models/person_detector/{config.pbtxt,1/model.onnx}`). `config.pbtxt` is Triton's and OVMS ignores it.
+- **Consequences:**
+  - Dev measures function, not performance. Latency and throughput are measured on Triton/TensorRT on an L4 (SPEC-011).
+  - The two servers differ in features the client does not use: Triton's dynamic batching and CUDA shared memory. The client sends one frame per request and relies on server-side dynamic batching in production.
+  - A CI job against Triton (CPU build) is an M2 task, to catch protocol drift.

@@ -88,6 +88,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 - Docker: gofmt and vet clean, all tests pass with `-race`.
 - Full stack: `cam-testcam` online at 15 fps, 1280×720, h264. It recovered from a MediaMTX restart without restarting the worker, and the UI was checked in Chrome. See the SPEC-009 implementation notes.
 
+### 2026-12-07: M1.4 Decode and person detector on real streams (SPEC-010)
+
+#### Decided
+- ADR-015: the dev inference server is OpenVINO Model Server 2026.0 on CPU and production is Triton (ADR-013). Both speak the KServe v2 / Open Inference Protocol gRPC API, so the Go client is the same.
+- SPEC-010 r3: real cameras push frames through `Camera.Observe`. The checkpoint is D-FINE-S COCO from the official D-FINE release.
+
+#### Added
+- `internal/decode` (cgo, build tag `ffmpeg`): go-astiav v0.39.0 on FFmpeg 7.1 decodes H.264/H.265 access units with slice threads and scales the sampled frames to RGB24 at the model size. Without the tag, a stub returns `ErrUnavailable`. `Sampler` limits conversion to the analytics fps (REQ-010-1).
+- `internal/infer`: KServe v2 gRPC client. The proto is vendored in `api/third_party/kserve` and generated into `internal/gen/inferencepb`. The client preprocesses to FP32 CHW, accepts raw or typed output contents, and filters to person with score ≥ threshold, clamping boxes to the image; there is no NMS (REQ-010-2).
+- `pipeline.Camera.Observe` and `pipeline.Batch` (push path), plus `CameraSpec.RealDetector` (REQ-010-3).
+- vision-worker: with `INFER_URL`, every non-simulated camera with a stream on a loaded floor runs decode → infer → track → project → publish. Only the newest frame waits for inference. A `detect` stats line is logged every 10 s.
+- `scripts/export-model.sh` exports the pinned D-FINE commit and the D-FINE-S COCO checkpoint to `models/person_detector/1/model.onnx` (gitignored). `models/person_detector/config.pbtxt` configures Triton.
+- Compose: an `inference` service (OVMS); the vision-worker is built from the cgo `vision-worker` Dockerfile target (Debian trixie with FFmpeg 7.1 runtime libraries). A MediaMTX `pedcam` path loops OpenCV's `vtest.avi` from the `clips` volume (REQ-010-4).
+- Tests: `TestDecodeH264ToRGB` and `TestUnsupportedCodec` (`-tags ffmpeg`), `TestSamplerKeepsTargetRate`, `TestAnnexB`, `TestDetectAgainstFakeServer`, `TestDetectRejectsWrongSize`, `TestFilterClampsToImage`, `TestRealDetectorCameraObserves`.
+
+#### Verified
+- Docker: gofmt and vet clean. All tests pass with `-race`, and with `-tags ffmpeg` in the `gobuild-ffmpeg` toolchain image.
+- OVMS loads the exported model with a dynamic batch axis: `images` FP32 [N,3,640,640] and `orig_target_sizes` INT64 [N,2] in; `labels`, `boxes` and `scores` (300 queries) out.
+- Full stack, `cam-pedcam` (REQ-010-4):
+  - 4.5–8 persons per frame. The two test-pattern cameras show 0.
+  - In 20 s on the bus: 45 protobuf batches, 141 detections, all owned, with world coordinates. 14 tracks, 8 of them seen in 10 or more frames.
+  - Mean capture-to-bus lag is 560 ms, and the aggregator's late-drop counter did not rise.
+- CPU numbers (OVMS, 1 infer request, 3 cameras sharing it): about 0.4 s per inference and about 2.4 inferred fps per camera at a 5 fps sampled rate. The rest are dropped as stale, by design.
+
 ### 2026-12-07: M0 verified (build, tests, end-to-end integration)
 
 Verified in Docker (the Go toolchain is blocked on the Windows host): `gofmt` clean, `go vet` clean, **30/30 tests pass with `-race`**. The counting-accuracy gate measures **7.8% MAE** against simulated ground truth (gate 15%, REQ-004-7). Full stack via `docker compose --profile app up --build`:

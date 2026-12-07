@@ -6,9 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"campusvision/internal/events"
 	"campusvision/internal/geo"
 	"campusvision/internal/seed"
 	"campusvision/internal/sim"
+	"campusvision/internal/track"
 )
 
 // demoSpec builds the demo floor from the same seed file the system loads (REQ-001-6).
@@ -170,5 +172,42 @@ func TestIngestOnlyCameraOwnsNothing(t *testing.T) {
 	}
 	if len(f.Skipped) != 1 || f.Skipped[0] != "cam-real" {
 		t.Fatalf("skipped %v", f.Skipped)
+	}
+}
+
+// REQ-010-3: a real camera with a detector owns cells like a simulated one, gets an Observe
+// pipeline, and projects pushed detections onto the floor.
+func TestRealDetectorCameraObserves(t *testing.T) {
+	spec := demoSpec(t)
+	real := spec.Cameras[0]
+	real.ID, real.Simulated, real.RealDetector = "cam-real", false, true
+	spec.Cameras = append([]CameraSpec{real}, spec.Cameras...) // first, so it wins ties with its twin
+	f, err := NewSimFloor(spec, 1, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cam := f.Real["cam-real"]
+	if cam == nil || f.Own.CoveredCells()["cam-real"] == 0 {
+		t.Fatalf("real detecting camera has no pipeline or owns no cells: %v", f.Own.CoveredCells())
+	}
+	// A person standing 6 m in front of the camera: project a floor point into the image and back.
+	pose := *real.Pose
+	img := pose.GroundToImage()
+	ground := pose.Position()
+	target := geo.Point{X: ground.X + 6*math.Cos(pose.YawDeg*math.Pi/180), Y: ground.Y + 6*math.Sin(pose.YawDeg*math.Pi/180)}
+	foot, ok := img.Project(target.X, target.Y)
+	if !ok {
+		t.Fatal("target not in front of camera")
+	}
+	det := track.Detection{Box: track.Box{X1: foot.X - 20, Y1: foot.Y - 120, X2: foot.X + 20, Y2: foot.Y}, Conf: 0.9}
+	var out []events.Detection
+	for i := 0; i < 3; i++ { // tracker confirms after a few frames
+		out = cam.Observe(noon.Add(time.Duration(i)*200*time.Millisecond), []track.Detection{det})
+	}
+	if len(out) != 1 {
+		t.Fatalf("got %d detections", len(out))
+	}
+	if d := geo.Dist(geo.Point{X: out[0].World[0], Y: out[0].World[1]}, target); d > 0.01 {
+		t.Fatalf("projected %.3f m from the target", d)
 	}
 }

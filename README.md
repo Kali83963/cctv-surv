@@ -54,7 +54,7 @@ curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
   "pose": {"x": 59, "y": 1, "height_m": 3.5, "yaw_deg": 135, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720}}'
 ```
 
-Within 30 s, `GET /v1/cameras/cam-testcam` shows `health.status: "online"` at about 15 fps, and the UI camera list shows a status marker. Until the detector lands (SPEC-010), real cameras report health only and own no grid cells (REQ-009-7).
+Within 30 s, `GET /v1/cameras/cam-testcam` shows `health.status: "online"` at about 15 fps, and the UI camera list shows a status marker. Without an inference server (`INFER_URL` unset), real cameras report health only and own no grid cells (REQ-009-7). See SPEC-010 below for detection.
 
 | Variable | Service | Default | Purpose |
 |---|---|---|---|
@@ -81,12 +81,48 @@ curl -X POST localhost:8080/v1/onvif/probe -H 'Content-Type: application/json' \
 
 The response names a `main_profile` and an `analytics_profile`. Register the analytics profile's `stream_uri`, rewritten to an address the relay can reach. `POST /v1/onvif/discover {"timeout_ms": 3000}` needs layer-2 access to the camera network, so it finds nothing inside Docker Desktop. For real deployments, set your own key: `CV_SECRET_KEY=$(openssl rand -base64 32)`.
 
+## Person detection on real streams (SPEC-010)
+
+Real cameras are decoded with FFmpeg (go-astiav, cgo, `-tags ffmpeg`) and run through D-FINE-S (Apache-2.0, COCO weights, ADR-012) on an inference server that speaks the KServe v2 gRPC protocol: OpenVINO Model Server on CPU in dev (ADR-015), Triton on the GPU in production (ADR-013).
+
+1. Export the model once (it downloads the official D-FINE checkpoint and CPU PyTorch into a throwaway container; the ONNX file lands in `models/person_detector/1/`, which is gitignored):
+
+   ```bash
+   docker run --rm --memory 6g -v cv-modelbuild:/work -v "$PWD/models:/models" \
+     -v "$PWD/scripts:/scripts:ro" python:3.11-slim sh /scripts/export-model.sh
+   ```
+
+   Git Bash on Windows needs `MSYS_NO_PATHCONV=1` in front and `$(pwd -W)` instead of `$PWD`. The export needs about 3 GB of RAM. The memory cap makes an overrun kill the container instead of hanging Docker Desktop.
+
+2. `docker compose --profile app up -d --build` starts the `inference` service, and the vision-worker gets `INFER_URL=inference:9000`. Every non-simulated camera with a stream on a loaded floor is then decoded, detected, tracked and published like a simulated one. Its worker log prints `detect` stats every 10 s.
+
+**Pedestrian test camera.** Put OpenCV's sample clip into the `clips` volume (8 MB, official opencv/opencv repo; never committed) and register `pedcam`, which MediaMTX loops on demand:
+
+```bash
+docker run --rm -v campusvision_clips:/clips python:3.11-slim python -c "import urllib.request as u; u.urlretrieve('https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi', '/clips/vtest.avi')"
+```
+
+Then register it (the pose is illustrative: the clip is not of this floor, so map positions show that the chain works, not where those people really are):
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-pedcam", "floor_id": "library-g", "name": "Pedestrian clip (relay)",
+  "stream_url": "rtsp://mediamtx:8554/pedcam", "max_range_m": 25, "analytics_fps": 5,
+  "pose": {"x": 32, "y": 2, "height_m": 6, "yaw_deg": 90, "tilt_deg": 35, "hfov_deg": 60, "image_w": 768, "image_h": 576}}'
+docker compose restart vision-worker   # a new camera joins the ownership mask at worker start (SPEC-009 notes)
+```
+
+Detection variables (vision-worker): `INFER_URL` (empty or `off` = health only), `INFER_MODEL` (default `person_detector`), `DETECT_MIN_SCORE` (default 0.45).
+
+Decoder tests need FFmpeg headers: `docker build --target gobuild-ffmpeg -t cv-gobuild-ffmpeg .` then run the test command below in `cv-gobuild-ffmpeg` with `go test -tags ffmpeg ./...`.
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
 
 ```bash
-docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -v cv-gobuild:/root/.cache/go-build -w /src golang:1   sh -c 'gofmt -l . ; go vet ./... && go test -race ./...'
+docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -v cv-gobuild:/root/.cache/go-build -w /src golang:1 \
+  sh -c 'gofmt -l . ; go vet ./... && go test -race ./...'
 ```
 
 Replay through the compose image: `docker compose --profile app run --rm vision-worker -replay-from ... -replay-to ...`.
