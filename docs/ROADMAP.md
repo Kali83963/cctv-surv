@@ -23,16 +23,18 @@ Goal: one command brings up a working end-to-end system on a laptop **without GP
 
 **Exit criteria:** `go test ./...` green. The simulated pipeline counts within 15% MAE of ground truth (REQ-004-7). The UI shows coverage and live and historical heatmaps.
 
-## M1: Real cameras, phase 0/1 ⬜
+## M1: Real cameras, phase 0/1 🚧
+
+Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard them over ONVIF with encrypted credentials, use compact event contracts, then decode and detect.
 
 | # | Task | Spec | Status |
 |---|---|---|---|
-| 1.1 | Protobuf contracts with buf, replacing JSON events (ADR-001) | SPEC-007 | ⬜ |
-| 1.2 | ONVIF discovery and probe (WS-Discovery, profiles, stream URIs, time drift) | SPEC-008 | ⬜ |
-| 1.3 | MediaMTX relay in the compose stack, RTSP `Source` (gortsplib) with reconnect watchdog | SPEC-009 | ⬜ |
-| 1.4 | Decode (GStreamer/NVDEC, CPU fallback) + Triton detector (`Detector` impl #2) | SPEC-010 | ⬜ |
-| 1.5 | Benchmark: 10 real cameras on one GPU node, streams per GPU, count accuracy | SPEC-011 | ⬜ |
-| 1.6 | Calibration studio UI (snapshot ↔ floor plan point picking, ROI mask) | SPEC-012 | ⬜ |
+| 1.1 | Protobuf contracts with buf, replacing JSON events with legacy JSON still accepted (ADR-001) | [SPEC-007](specs/SPEC-007-protobuf-contracts.md) | ⬜ |
+| 1.2 | ONVIF discovery and probe, encrypted camera credentials | [SPEC-008](specs/SPEC-008-onvif-onboarding.md) | ⬜ |
+| 1.3 | MediaMTX relay + sync, RTSP `Source` with reconnect watchdog, camera health | [SPEC-009](specs/SPEC-009-rtsp-relay-source.md) | ✅ verified 2026-12-07 |
+| 1.4 | Decode + Triton detector (`Detector` impl #2). **Blocked on decisions D1–D3** | [SPEC-010](specs/SPEC-010-decode-detector.md) | ⏸ |
+| 1.5 | Benchmark on real cameras and a GPU node. **Needs hardware** | [SPEC-011](specs/SPEC-011-benchmark.md) | ⏸ |
+| 1.6 | Calibration studio UI | [SPEC-012](specs/SPEC-012-calibration-studio.md) | ⬜ |
 
 ## M2: MVP for one pilot building, phase 1 ⬜
 

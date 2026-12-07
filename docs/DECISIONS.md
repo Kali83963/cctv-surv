@@ -51,3 +51,21 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Context:** With limits retention, every detection batch stayed on disk for 24 h after it had been aggregated. An 8 h replay wrote 6.9 GB, and JetStream publish acks stalled.
 - **Decision:** `InterestPolicy`. A message is deleted once every consumer (today: the durable `aggregator`) has acked it. The 24 h / 4 GiB caps stay as safety limits. Raw detections are not an archive: the archive is the video recording (plan §6.4) plus the aggregates.
 - **Consequences:** The stream holds only the unprocessed backlog (0 B at steady state). A durable consumer still buffers through aggregator downtime. A new consumer (e.g. an alert engine) sees only messages published after it was created. A stream created with another policy must be deleted once (README).
+
+## ADR-009: MediaMTX as the per-site RTSP relay, configured through its API
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-009)
+- **Context:** IP cameras accept only a few RTSP sessions, and analytics, recording and live view all need the stream (plan §6.4).
+- **Decision:** One MediaMTX per edge site. Each camera is one path named after its camera ID. Paths are created and updated through the MediaMTX control API (`/v3/config/paths/*`) by an idempotent reconcile loop (`internal/relay`). They are not written into a static config file. Consumers always read `rtsp://<relay>:8554/<camera-id>`.
+- **Consequences:** Adding a camera takes effect without a restart. The relay is the single place that holds camera credentials at runtime. MediaMTX recording (M2) attaches to the same paths.
+
+## ADR-010: Open MediaMTX API inside the compose network (dev only)
+- **Date:** 2026-12-07 · **Status:** Accepted for dev; **must be replaced before any deployment**
+- **Context:** By default, MediaMTX allows the control API from localhost only. The api-gateway reaches it from another container.
+- **Decision:** In `deploy/mediamtx/mediamtx.yml` (dev), `authInternalUsers` grants `any` user publish/read/playback/api. Ports 8554 and 9997 are published only for local debugging.
+- **Consequences:** Anyone on the dev host network can reconfigure the relay and read the streams. The M2 hardening task: a dedicated API user/password from a secret, read-only users per consumer, and no host port for :9997.
+
+## ADR-011: Camera credentials encrypted at rest with AES-256-GCM (env key)
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-008), interim until Vault/KMS (M2)
+- **Context:** The relay needs camera usernames and passwords. Plaintext in `cameras.stream_url` would leak through API responses, logs and backups.
+- **Decision:** A `camera_secrets` table holds AES-256-GCM ciphertext. The key comes from `CV_SECRET_KEY` (base64, 32 bytes), and the camera ID is bound as additional authenticated data. Without a key, credentials are refused rather than stored in plaintext. `stream_url` must not contain user info.
+- **Consequences:** Rotating the key needs a re-encryption tool (M2). A DB dump alone does not reveal credentials. The decrypted URL exists in memory and in the MediaMTX runtime config (ADR-010 scope).

@@ -143,3 +143,32 @@ func TestEventPrecision(t *testing.T) {
 		t.Fatal("no detections")
 	}
 }
+
+// REQ-009-7: an ingest-only (non-simulated, no detector yet) camera owns no cells, and the
+// detecting cameras keep exactly the cells they owned without it.
+func TestIngestOnlyCameraOwnsNothing(t *testing.T) {
+	spec := demoSpec(t)
+	base, err := NewSimFloor(spec, 1, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := spec.Cameras[0] // same pose and FOV as a detecting camera, so it would win ties
+	real.ID, real.Simulated = "cam-real", false
+	spec.Cameras = append([]CameraSpec{real}, spec.Cameras...)
+	f, err := NewSimFloor(spec, 1, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := f.Own.CoveredCells()
+	if cells["cam-real"] != 0 {
+		t.Fatalf("ingest-only camera owns %d cells", cells["cam-real"])
+	}
+	for id, n := range base.Own.CoveredCells() {
+		if cells[id] != n {
+			t.Fatalf("camera %s owns %d cells, want %d", id, cells[id], n)
+		}
+	}
+	if len(f.Skipped) != 1 || f.Skipped[0] != "cam-real" {
+		t.Fatalf("skipped %v", f.Skipped)
+	}
+}

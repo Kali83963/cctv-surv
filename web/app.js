@@ -11,13 +11,21 @@ const STATUS = {
   busy: { color: '#fbb315', icon: '▲', label: 'Busy' },
   full: { color: '#dc3c3d', icon: '■', label: 'Full' },
 };
+// Camera stream health (REQ-009-5) reuses the reserved status hues, each with its own shape + label.
+const CAM_STATUS = {
+  online: { color: '#0aac23', icon: '●', shape: 'circle', label: 'Online' },
+  connecting: { color: '#fbb315', icon: '▲', shape: 'triangle', label: 'Connecting' },
+  offline: { color: '#dc3c3d', icon: '■', shape: 'square', label: 'Offline' },
+};
+const camStatus = (c) => (c.simulated ? null : CAM_STATUS[c.health?.status] || null);
+const HEALTH_REFRESH_MS = 5000;
 const LIVE_ALPHA = 1 / 30; // 30-second exponential average for the live heatmap
 const LIVE_MAX = 1;        // live scale: 0..1 person per cell
 
 const state = {
   floor: null, coverage: null, mode: 'live', es: null,
   heat: new Map(), heatMax: LIVE_MAX, heatTitle: '', heatUnit: '',
-  zoneRows: [], view: null, cells: null,
+  zoneRows: [], view: null, cells: null, healthTimer: null,
 };
 
 async function api(path) {
@@ -57,6 +65,20 @@ async function loadFloor(id) {
   renderCoverage(); renderCams(); renderZones();
   if (state.mode === 'live') startLive(); else { await loadJobs(); await loadHistory(); }
   draw();
+  clearInterval(state.healthTimer);
+  state.healthTimer = setInterval(refreshHealth, HEALTH_REFRESH_MS);
+}
+
+// Refresh camera stream health only; geometry does not change while a floor is shown. REQ-009-5
+async function refreshHealth() {
+  const f = state.floor;
+  if (!f || document.hidden || !f.cameras.some((c) => !c.simulated)) return;
+  let fresh;
+  try { fresh = await api(`/v1/floors/${f.id}`); } catch { return; }
+  if (state.floor !== f) return; // floor changed while fetching
+  const byId = new Map(fresh.cameras.map((c) => [c.id, c]));
+  for (const c of f.cameras) c.health = byId.get(c.id)?.health;
+  renderCams(); draw();
 }
 
 function wireControls() {
@@ -228,8 +250,17 @@ function renderCoverage() {
 }
 
 function renderCams() {
-  $('cams').innerHTML = state.floor.cameras.map((c) => `<li><span>${escapeHTML(c.name)}</span>
-    <span class="muted">${c.simulated ? 'simulated' : c.status}${c.calibration_error_m != null ? ` · ±${fmt(c.calibration_error_m, 2)} m` : ''}</span></li>`).join('');
+  $('cams').innerHTML = state.floor.cameras.map((c) => {
+    const st = camStatus(c);
+    const h = c.health;
+    let what = 'simulated';
+    if (!c.simulated) {
+      what = st ? `<span class="sdot" style="color:${st.color}" aria-hidden="true">${st.icon}</span> ${st.label}` : 'no stream report';
+      if (h && h.status === 'online') what += ` · ${fmt(h.fps, 0)} fps · ${h.width}×${h.height} ${escapeHTML(h.codec)}`;
+    }
+    return `<li><span>${escapeHTML(c.name)}</span>
+    <span class="muted">${what}${c.calibration_error_m != null ? ` · ±${fmt(c.calibration_error_m, 2)} m` : ''}</span></li>`;
+  }).join('');
 }
 
 function escapeHTML(s) {
@@ -409,8 +440,12 @@ function draw() {
       ctx.strokeStyle = '#191919'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + 14 * Math.cos(a), py - 14 * Math.sin(a)); ctx.stroke();
     }
-    ctx.beginPath(); ctx.arc(px, py, 5, 0, 2 * Math.PI);
-    ctx.fillStyle = '#191919'; ctx.fill();
+    const st = camStatus(cam);
+    ctx.beginPath();
+    if (st?.shape === 'triangle') { ctx.moveTo(px, py - 7); ctx.lineTo(px + 6.5, py + 5); ctx.lineTo(px - 6.5, py + 5); ctx.closePath(); }
+    else if (st?.shape === 'square') ctx.rect(px - 5.5, py - 5.5, 11, 11);
+    else ctx.arc(px, py, st ? 6 : 5, 0, 2 * Math.PI);
+    ctx.fillStyle = st ? st.color : '#191919'; ctx.fill();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
   }
   // zone labels (text ink, never series colour)
@@ -450,7 +485,14 @@ function onHover(e) {
   const cam = f.cameras.find((c) => Math.hypot(v.X(c.position.x) - px, v.Y(c.position.y) - py) < 10);
   let html = '';
   if (cam) {
-    html = `<b>${escapeHTML(cam.name)}</b><br>${cam.simulated ? 'Simulated camera' : escapeHTML(cam.stream_url)}<br>Range ${fmt(cam.max_range_m, 0)} m`;
+    const st = camStatus(cam), h = cam.health;
+    let stream = 'Simulated camera';
+    if (!cam.simulated) {
+      stream = st ? `${st.icon} ${st.label}` : 'No stream report yet';
+      if (h && h.status === 'online') stream += ` · ${fmt(h.fps, 1)} fps · ${fmt(h.bitrate_kbps / 1000, 1)} Mbit/s`;
+      if (h && h.status !== 'online' && h.last_error) stream += `<br><span class="muted">${escapeHTML(h.last_error)}</span>`;
+    }
+    html = `<b>${escapeHTML(cam.name)}</b><br>${stream}<br>Range ${fmt(cam.max_range_m, 0)} m`;
   } else {
     const w = v.inv(px, py);
     if (w.x < f.origin_x || w.y < f.origin_y || w.x > f.origin_x + f.width_m || w.y > f.origin_y + f.height_m) { tip.hidden = true; return; }

@@ -154,10 +154,20 @@ func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*F
 		}
 	}
 	f := &Floor{SiteID: spec.SiteID, FloorID: spec.FloorID, World: sim.NewWorld(seed, zones, entrances, scale)}
-	f.Own = BuildOwnership(spec)
+	// Only cameras that produce detections may own cells: otherwise an ingest-only camera
+	// would take cells from a detecting one and those people would never be counted. REQ-009-7
+	detecting := spec
+	detecting.Cameras = nil
+	for _, c := range spec.Cameras {
+		if c.Simulated && c.Pose != nil {
+			detecting.Cameras = append(detecting.Cameras, c)
+		} else {
+			f.Skipped = append(f.Skipped, c.ID)
+		}
+	}
+	f.Own = BuildOwnership(detecting)
 	for i, c := range spec.Cameras {
 		if !c.Simulated || c.Pose == nil {
-			f.Skipped = append(f.Skipped, c.ID)
 			continue
 		}
 		det := sim.NewCamera(*c.Pose, f.World, noise, seed+int64(i)+1)

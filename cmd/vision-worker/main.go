@@ -1,7 +1,9 @@
 // Command vision-worker runs the perception pipeline for every camera it is assigned and
 // publishes per-frame detections to JetStream (SPEC-004).
 //
-// M0 uses simulated cameras (ADR-004). Live mode follows wall-clock time; replay mode
+// Simulated cameras produce detections (ADR-004). Real cameras are ingested through the
+// MediaMTX relay for health only until the detector lands (SPEC-009, SPEC-010).
+// Live mode follows wall-clock time; replay mode
 // processes a past time range as fast as possible, as recorded footage would be.
 //
 //	go run ./cmd/vision-worker                                  # live
@@ -94,20 +96,25 @@ func main() {
 		fatal("ensure streams", err)
 	}
 
-	floors := waitForFloors(ctx, st, o)
-	if ctx.Err() != nil {
-		return
-	}
-
 	if o.replay {
-		for _, f := range floors {
+		for _, f := range waitForFloors(ctx, st, o) {
 			if err := runReplay(ctx, st, js, f, o); err != nil {
 				fatal("replay", err)
 			}
 		}
 		return
 	}
+
 	var wg sync.WaitGroup
+	// Real cameras: ingest through the relay and report health. REQ-009-6
+	if relayURL := config.Env("RELAY_RTSP_URL", "rtsp://localhost:8554"); relayURL != "off" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			newIngest(st, relayURL).run(ctx)
+		}()
+	}
+	floors := waitForFloors(ctx, st, o)
 	for _, f := range floors {
 		wg.Add(1)
 		go func(f *pipeline.Floor) {
@@ -170,7 +177,7 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 			return nil, err
 		}
 		if len(f.Skipped) > 0 {
-			slog.Warn("cameras without a detector in M0 (real RTSP arrives in M1)", "floor", id, "cameras", f.Skipped)
+			slog.Info("cameras without a detector yet (ingest only until SPEC-010)", "floor", id, "cameras", f.Skipped)
 		}
 		if len(f.Cameras) == 0 {
 			continue

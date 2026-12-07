@@ -22,7 +22,7 @@ The camera simulator stands in for real cameras and GPU inference (ADR-004). Eve
 Requirements: Docker, Go 1.26+.
 
 ```bash
-docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222
+docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222, MediaMTX relay :8554/:9997
 go run ./tools/seed                        # migrations + demo campus (1 floor, 5 zones, 6 cameras)
 go run ./cmd/api-gateway                   # http://localhost:8080
 go run ./cmd/analytics-aggregator
@@ -43,6 +43,24 @@ go run ./cmd/vision-worker -replay-from 2026-12-07T08:00:00Z -replay-to 2026-12-
 
 Tests: `go test ./...`. This includes the counting-accuracy gate, REQ-004-7.
 
+## Real cameras through the relay (M1, SPEC-009)
+
+MediaMTX relays every camera that has a `stream_url`: the api-gateway creates the path `cam/<camera-id>` through the relay API, and the vision-worker reads `rtsp://<relay>/cam/<camera-id>`. MediaMTX also publishes a synthetic `testcam` (1280×720, 15 fps H.264), so you can try ingest without hardware:
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-testcam", "floor_id": "library-g", "name": "Test pattern (relay)",
+  "stream_url": "rtsp://mediamtx:8554/testcam", "max_range_m": 15,
+  "pose": {"x": 59, "y": 1, "height_m": 3.5, "yaw_deg": 135, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720}}'
+```
+
+Within 30 s, `GET /v1/cameras/cam-testcam` shows `health.status: "online"` at about 15 fps, and the UI camera list shows a status marker. Until the detector lands (SPEC-010), real cameras report health only and own no grid cells (REQ-009-7).
+
+| Variable | Service | Default | Purpose |
+|---|---|---|---|
+| `RELAY_API_URL` | api-gateway | `http://localhost:9997` | MediaMTX control API for path sync (`off` disables) |
+| `RELAY_RTSP_URL` | vision-worker | `rtsp://localhost:8554` | Where the worker reads cameras (`off` disables ingest) |
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
@@ -61,12 +79,13 @@ NATS cannot change a stream's retention policy in place. If the aggregator logs 
 docker run --rm --network campusvision_default natsio/nats-box nats -s nats://nats:4222 stream rm DETECTIONS -f
 ```
 
-## API (M0)
+## API
 
 | Method | Path | Spec |
 |---|---|---|
 | GET | `/v1/sites` | REQ-003-2 |
-| GET | `/v1/floors/{id}` | REQ-003-3 |
+| GET | `/v1/floors/{id}` (cameras include `health`, REQ-009-5) | REQ-003-3 |
+| GET | `/v1/cameras/{id}` | REQ-009-5 |
 | GET | `/v1/floors/{id}/coverage` | REQ-003-6 |
 | POST | `/v1/cameras` | REQ-003-4 |
 | POST | `/v1/cameras/{id}/calibration` | REQ-003-5 |

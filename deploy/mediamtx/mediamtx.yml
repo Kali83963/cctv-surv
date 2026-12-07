@@ -1,0 +1,38 @@
+# MediaMTX relay for local development (SPEC-009 REQ-009-1, ADR-009).
+# Each real camera is pulled once into path cam/<camera-id>; those paths are created
+# by the api-gateway through the control API (internal/relay). Do not add them here.
+logLevel: info
+
+# Control API, used by relay sync. Open in dev only (ADR-010).
+api: yes
+apiAddress: :9997
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+
+# Dev: anyone may publish, read and use the API (ADR-010; hardened in M2).
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+
+paths:
+  # Synthetic camera: 1280x720, 15 fps H.264 test pattern, GOP 2 s.
+  testcam:
+    runOnInit: >-
+      ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc2=size=1280x720:rate=15
+      -c:v libx264 -preset ultrafast -tune zerolatency -g 30 -pix_fmt yuv420p
+      -f rtsp -rtsp_transport tcp rtsp://localhost:$RTSP_PORT/$MTX_PATH
+    runOnInitRestart: yes

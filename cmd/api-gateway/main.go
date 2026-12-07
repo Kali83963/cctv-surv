@@ -54,6 +54,10 @@ func main() {
 	}
 
 	api := &API{st: st, svc: mapsvc.New(st), hub: hub}
+	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
+		api.relay = newRelaySyncer(st, relayAPI)
+		go api.relay.run(ctx)
+	}
 	mux := http.NewServeMux()
 	api.routes(mux)
 	mux.Handle("GET /", http.FileServer(http.Dir(webDir)))

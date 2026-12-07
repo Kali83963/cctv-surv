@@ -43,6 +43,7 @@ func TestCameraInputResolve(t *testing.T) {
 	for _, bad := range []CameraInput{
 		{FloorID: "f", Pose: &p},
 		{ID: "cam.1", FloorID: "f", Pose: &p},
+		{ID: "cam/1", FloorID: "f", Pose: &p}, // REQ-009-2: would escape the relay's cam/ prefix
 		{ID: "cam-1", FloorID: "f"},
 	} {
 		if _, err := bad.Resolve(); !errors.Is(err, ErrInvalid) {

@@ -5,6 +5,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-07: M1.3 RTSP relay, source and camera health (SPEC-009)
+
+#### Added
+- **MediaMTX relay** in `compose.yaml` (`deploy/mediamtx/mediamtx.yml`), with RTSP on :8554, the API on :9997, and a synthetic `testcam` path (1280×720, 15 fps H.264) (REQ-009-1, ADR-009, ADR-010).
+- **`internal/relay`:** sync from the camera registry to MediaMTX paths `cam/<camera-id>` (add, patch, delete; unmanaged paths untouched; idempotent). The api-gateway runs it at start-up, after each camera upsert, and every 30 s. Errors never include the source URL (REQ-009-2, REQ-008-5).
+- **`internal/source`:**
+  - `Source`/`Frame` and the gortsplib v5 RTSP/TCP client for H.264 and H.265, with wall-clock PTS (RTCP NTP, else arrival plus RTP offset).
+  - Waits for a random-access unit, then prepends SDP parameter sets.
+  - Backoff from 1 s doubling to 30 s, a 5 s stall watchdog, and health statistics (REQ-009-3/4/5).
+- **Camera health:**
+  - Migration `0003_camera_health`. The vision-worker writes health every 5 s.
+  - `GET /v1/floors/{id}` and `GET /v1/cameras/{id}` include `health`. A report older than 15 s is shown as `offline`.
+  - The UI shows a status marker (● Online / ▲ Connecting / ■ Offline, reserved colours plus shape and label) on the map, in the camera list and in the tooltip, refreshed every 5 s (REQ-009-5).
+- **Vision-worker ingest** of every non-simulated camera with a `stream_url`, through the relay (REQ-009-6).
+- Tests:
+  - `relay`: `TestSyncAddsPatchesDeletes`, `TestSyncErrorDoesNotLeakSource`
+  - `source`: `TestBackoff`, `TestH264Resolution`, `TestWithParams`, `TestHealthSnapshot`, `TestRunRetriesUntilCancelled`
+  - `pipeline`: `TestIngestOnlyCameraOwnsNothing`
+
+#### Changed
+- Grid ownership counts only cameras that produce detections (REQ-009-7).
+- Camera IDs must match `[A-Za-z0-9_-]{1,64}` (REQ-009-2).
+- New specs: SPEC-007, SPEC-008 and SPEC-009 approved; SPEC-010, SPEC-011 and SPEC-012 drafted. New ADRs: ADR-009 (MediaMTX relay), ADR-010 (dev relay API open), ADR-011 (AES-GCM camera secrets).
+
+#### Verified
+- Docker: gofmt and vet clean, all tests pass with `-race`.
+- Full stack: `cam-testcam` online at 15 fps, 1280×720, h264. It recovered from a MediaMTX restart without restarting the worker, and the UI was checked in Chrome. See the SPEC-009 implementation notes.
+
 ### 2026-12-07: M0 verified (build, tests, end-to-end integration)
 
 Verified in Docker (the Go toolchain is blocked on the Windows host): `gofmt` clean, `go vet` clean, **30/30 tests pass with `-race`**. The counting-accuracy gate measures **7.8% MAE** against simulated ground truth (gate 15%, REQ-004-7). Full stack via `docker compose --profile app up --build`:

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"campusvision/internal/geo"
@@ -18,6 +19,9 @@ var ErrInvalid = errors.New("invalid request")
 func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
+
+// validID keeps camera IDs safe in NATS subjects and MediaMTX path names (REQ-009-2).
+var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // Service is the map service.
 type Service struct{ st *store.Store }
@@ -49,8 +53,8 @@ func (in *CameraInput) Resolve() (store.CameraRow, error) {
 	if strings.TrimSpace(in.ID) == "" || strings.TrimSpace(in.FloorID) == "" {
 		return store.CameraRow{}, invalid("id and floor_id are required")
 	}
-	if strings.ContainsAny(in.ID, ". *>") {
-		return store.CameraRow{}, invalid("camera id must not contain '.', '*', '>' or spaces (used in NATS subjects)")
+	if !validID.MatchString(in.ID) {
+		return store.CameraRow{}, invalid("camera id must be 1-64 of A-Z a-z 0-9 _ - (used in NATS subjects and relay paths)")
 	}
 	row := store.CameraRow{
 		ID: in.ID, SiteID: in.SiteID, FloorID: in.FloorID, Name: in.Name, Vendor: in.Vendor, Model: in.Model,

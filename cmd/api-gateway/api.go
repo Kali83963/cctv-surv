@@ -16,9 +16,10 @@ import (
 
 // API holds the HTTP handlers.
 type API struct {
-	st  *store.Store
-	svc *mapsvc.Service
-	hub *hub
+	st    *store.Store
+	svc   *mapsvc.Service
+	hub   *hub
+	relay *relaySyncer // nil when the relay is disabled
 }
 
 const maxRange = 31 * 24 * time.Hour
@@ -68,6 +69,9 @@ func (a *API) upsertCamera(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, err := a.svc.UpsertCamera(r.Context(), in)
+	if err == nil {
+		a.relay.kick() // REQ-009-2
+	}
 	respond(w, c, err)
 }
 
