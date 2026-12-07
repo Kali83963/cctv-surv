@@ -211,3 +211,25 @@ func TestRealDetectorCameraObserves(t *testing.T) {
 		t.Fatalf("projected %.3f m from the target", d)
 	}
 }
+
+// REQ-012-3: detections whose foot point is outside the ROI are dropped before tracking.
+func TestROIFiltersDetections(t *testing.T) {
+	cam := NewCamera("c", geo.Identity(), nil, nil)
+	cam.ROI = geo.Polygon{{X: 0, Y: 300}, {X: 640, Y: 300}, {X: 640, Y: 480}, {X: 0, Y: 480}} // bottom band
+	in := track.Detection{Box: track.Box{X1: 100, Y1: 300, X2: 140, Y2: 400}, Conf: 0.9}      // foot (120, 400)
+	out := track.Detection{Box: track.Box{X1: 300, Y1: 100, X2: 340, Y2: 200}, Conf: 0.9}     // foot (320, 200)
+	var got []events.Detection
+	for i := 0; i < 3; i++ {
+		got = cam.Observe(noon.Add(time.Duration(i)*200*time.Millisecond), []track.Detection{in, out})
+	}
+	if len(got) != 1 || got[0].Foot != [2]float64{120, 400} {
+		t.Fatalf("got %+v, want only the detection inside the ROI", got)
+	}
+	cam.ROI = nil
+	for i := 3; i < 6; i++ {
+		got = cam.Observe(noon.Add(time.Duration(i)*200*time.Millisecond), []track.Detection{in, out})
+	}
+	if len(got) != 2 {
+		t.Fatalf("without an ROI got %d detections, want 2", len(got))
+	}
+}

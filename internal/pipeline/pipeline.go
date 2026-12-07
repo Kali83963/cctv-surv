@@ -31,6 +31,7 @@ type lastPos struct {
 type Camera struct {
 	ID      string
 	H       geo.Homography // image → floor
+	ROI     geo.Polygon    // image pixels; empty = whole image (REQ-012-3)
 	det     Detector
 	tracker *track.Tracker
 	own     *fusion.Ownership
@@ -58,6 +59,15 @@ func (c *Camera) Process(ts time.Time) ([]events.Detection, error) {
 // ts. Real cameras call it with inference results. Not safe for concurrent use per camera.
 // REQ-004-3/4/5, REQ-010-3
 func (c *Camera) Observe(ts time.Time, dets []track.Detection) []events.Detection {
+	if len(c.ROI) >= 3 { // outside the region of interest: never tracked (REQ-012-3)
+		kept := dets[:0:0]
+		for _, d := range dets {
+			if fx, fy := d.Box.FootPoint(); c.ROI.Contains(geo.Point{X: fx, Y: fy}) {
+				kept = append(kept, d)
+			}
+		}
+		dets = kept
+	}
 	tracks := c.tracker.Update(dets)
 	out := make([]events.Detection, 0, len(tracks))
 	for _, t := range tracks {
@@ -115,6 +125,7 @@ type CameraSpec struct {
 	ImageH    int
 	Pose      *geo.CameraPose
 	Simulated bool
+	ROI       geo.Polygon // image pixels; empty = whole image (REQ-012-3)
 	// RealDetector marks a non-simulated camera whose stream is decoded and run through the
 	// inference server (SPEC-010). Such cameras own cells and get a Floor.Real pipeline.
 	RealDetector bool
@@ -155,7 +166,7 @@ func BuildOwnership(spec FloorSpec) *fusion.Ownership {
 	for _, c := range spec.Cameras {
 		fov := c.FOV
 		if len(fov) == 0 && c.ImageW > 0 {
-			if p := geo.FieldOfView(c.H, c.ImageW, c.ImageH, c.Pos, c.MaxRange); p != nil {
+			if p := geo.FieldOfViewROI(c.H, c.ImageW, c.ImageH, c.ROI, c.Pos, c.MaxRange); p != nil {
 				fov = geo.MultiPolygon{p}
 			}
 		}
@@ -197,9 +208,13 @@ func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*F
 		case !c.detects():
 		case c.Simulated && f.World != nil:
 			det := sim.NewCamera(*c.Pose, f.World, noise, seed+int64(i)+1)
-			f.Cameras = append(f.Cameras, NewCamera(c.ID, c.H, det, f.Own))
+			cam := NewCamera(c.ID, c.H, det, f.Own)
+			cam.ROI = c.ROI
+			f.Cameras = append(f.Cameras, cam)
 		case !c.Simulated:
-			f.Real[c.ID] = NewCamera(c.ID, c.H, nil, f.Own)
+			cam := NewCamera(c.ID, c.H, nil, f.Own)
+			cam.ROI = c.ROI
+			f.Real[c.ID] = cam
 		}
 	}
 	return f, nil

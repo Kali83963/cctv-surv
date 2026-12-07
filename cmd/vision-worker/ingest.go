@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
 	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nats-io/nats.go"
 
 	"campusvision/internal/decode"
 	"campusvision/internal/events"
@@ -21,9 +28,10 @@ import (
 // ingest reads every non-simulated camera with a stream URL through the relay and reports
 // its health (REQ-009-5, REQ-009-6). With a detector configured, cameras that belong to a
 // loaded floor are decoded, detected, tracked and published (REQ-010-3); others are
-// health-only and their frames are dropped.
+// health-only. Every runner answers snapshot requests for its camera (REQ-012-1, ADR-016).
 type ingest struct {
 	st       *store.Store
+	nc       *nats.Conn // nil: no snapshots
 	relayURL string     // e.g. rtsp://mediamtx:8554
 	det      *detectEnv // nil: health only
 
@@ -53,10 +61,12 @@ type ingestRunner struct {
 	health    *source.Health
 	done      chan struct{}
 	detecting bool
+	cam       *pipeline.Camera // the pipeline a detecting runner feeds; replaced on reload
 }
 
-// setTargets installs the detecting cameras of the loaded floors. Health-only runners for
-// those cameras are restarted with detection by an immediate reconcile.
+// setTargets installs the detecting cameras of the loaded floors and reconciles at once:
+// health-only runners start detecting, and detecting runners whose pipeline was rebuilt
+// (new calibration, ROI or ownership) restart with the new one. REQ-012-5
 func (g *ingest) setTargets(t map[string]detectTarget) {
 	g.mu.Lock()
 	g.targets = t
@@ -70,13 +80,18 @@ func (g *ingest) setTargets(t map[string]detectTarget) {
 const (
 	ingestReconcile = 30 * time.Second
 	healthInterval  = 5 * time.Second
+	// snapshotDeadline is below the gateway's 10 s so the worker's own error reaches the caller.
+	snapshotDeadline = 9 * time.Second
+	// natsMaxJPEG keeps a snapshot under NATS's default 1 MB payload limit.
+	natsMaxJPEG = 900 << 10
 )
 
-func newIngest(st *store.Store, relayURL string) *ingest {
-	return &ingest{st: st, relayURL: strings.TrimRight(relayURL, "/"), running: map[string]*ingestRunner{}, kick: make(chan struct{}, 1)}
+func newIngest(st *store.Store, nc *nats.Conn, relayURL string) *ingest {
+	return &ingest{st: st, nc: nc, relayURL: strings.TrimRight(relayURL, "/"), running: map[string]*ingestRunner{}, kick: make(chan struct{}, 1)}
 }
 
-// run reconciles the camera set every 30 s and writes health every 5 s until ctx ends.
+// run reconciles the camera set every 30 s (and on setTargets) and writes health every 5 s
+// until ctx ends.
 func (g *ingest) run(ctx context.Context) {
 	g.reconcile(ctx)
 	rec := time.NewTicker(ingestReconcile)
@@ -111,10 +126,10 @@ func (g *ingest) reconcile(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, c := range cams {
-		_, hasTarget := g.targets[c.ID]
+		tgt, hasTarget := g.targets[c.ID]
 		wantDetect := g.det != nil && hasTarget
 		if r, ok := g.running[c.ID]; ok {
-			if r.detecting == wantDetect {
+			if r.detecting == wantDetect && (!wantDetect || r.cam == tgt.cam) {
 				continue // the relay follows stream_url changes; our relay URL depends only on the ID
 			}
 			r.cancel()
@@ -133,32 +148,55 @@ func (g *ingest) reconcile(ctx context.Context) {
 	}
 }
 
+// snapReq is a pending snapshot request.
+type snapReq struct {
+	msg      *nats.Msg
+	w, h     int
+	deadline time.Time
+}
+
 func (g *ingest) start(parent context.Context, id string, detecting bool) *ingestRunner {
 	ctx, cancel := context.WithCancel(parent)
-	r := &ingestRunner{cancel: cancel, health: source.NewHealth(id, time.Now()), done: make(chan struct{}), detecting: detecting}
 	tgt := g.targets[id]
+	r := &ingestRunner{cancel: cancel, health: source.NewHealth(id, time.Now()), done: make(chan struct{}), detecting: detecting}
+	if detecting {
+		r.cam = tgt.cam
+	}
 	src := &source.RTSP{CameraID: id, URL: g.relayURL + "/" + relay.PathName(id), Health: r.health}
 	frames := make(chan source.Frame, 64)
+	snaps := make(chan snapReq, 4)
+	var sub *nats.Subscription
+	if g.nc != nil {
+		var err error
+		sub, err = g.nc.Subscribe(events.SnapshotSubject(id), func(m *nats.Msg) {
+			var req events.SnapshotRequest
+			if err := json.Unmarshal(m.Data, &req); err != nil || req.W <= 0 || req.H <= 0 || req.W > 7680 || req.H > 4320 {
+				replySnapErr(m, events.SnapshotErrFailed, "bad snapshot request")
+				return
+			}
+			select {
+			case snaps <- snapReq{msg: m, w: req.W, h: req.H, deadline: time.Now().Add(snapshotDeadline)}:
+			default:
+				replySnapErr(m, events.SnapshotErrFailed, "too many snapshot requests for this camera")
+			}
+		})
+		if err != nil {
+			slog.Warn("ingest: snapshot subscription", "camera", id, "err", err)
+		}
+	}
 	go func() {
 		defer close(r.done)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if detecting {
-				g.detectLoop(ctx, id, tgt, frames)
-				return
-			}
-			for { // health only: count and drop
-				select {
-				case <-ctx.Done():
-					return
-				case <-frames:
-				}
-			}
+			g.frameLoop(ctx, id, tgt, detecting, frames, snaps)
 		}()
 		_ = src.Run(ctx, frames) // returns only when ctx is cancelled
 		wg.Wait()
+		if sub != nil {
+			_ = sub.Unsubscribe()
+		}
 	}()
 	return r
 }
@@ -201,18 +239,27 @@ type detectStats struct {
 	inferNS                                atomic.Int64
 }
 
-// detectLoop decodes every access unit, converts frames at the analytics rate, and hands only
-// the newest image to inference: when the detector is slower than the camera, stale frames
-// are dropped instead of queueing latency. REQ-010-1, REQ-010-3
-func (g *ingest) detectLoop(ctx context.Context, id string, tgt detectTarget, frames <-chan source.Frame) {
+// frameLoop decodes a camera's access units while it detects or a snapshot is pending.
+// Detection: frames are converted at the analytics rate and only the newest image waits for
+// inference, so a slow detector drops stale frames instead of queueing latency (REQ-010-1,
+// REQ-010-3). Snapshots: the newest decoded picture is scaled to the requested size; a
+// health-only camera starts a decoder for it and stops it afterwards (REQ-012-1).
+func (g *ingest) frameLoop(ctx context.Context, id string, tgt detectTarget, detecting bool, frames <-chan source.Frame, snaps <-chan snapReq) {
 	log := slog.With("camera", id)
-	latest := make(chan *decode.Image, 1)
+	var latest chan *decode.Image
 	st := &detectStats{}
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); g.inferLoop(ctx, id, tgt, latest, st) }()
-	go func() { defer wg.Done(); logStats(ctx, log, st) }()
 	defer wg.Wait()
+	if detecting {
+		latest = make(chan *decode.Image, 1)
+		wg.Add(2)
+		go func() { defer wg.Done(); g.inferLoop(ctx, id, tgt, latest, st) }()
+		go func() { defer wg.Done(); logStats(ctx, log, st) }()
+	}
+	outW, outH := 640, 640
+	if g.det != nil {
+		outW, outH = g.det.cfg.InputW, g.det.cfg.InputH
+	}
 
 	var dec decode.Decoder
 	var codec string
@@ -221,14 +268,38 @@ func (g *ingest) detectLoop(ctx context.Context, id string, tgt detectTarget, fr
 			dec.Close()
 		}
 	}()
+	unavailable := false // binary built without FFmpeg
+	var pending []snapReq
 	sampler := decode.NewSampler(tgt.fps)
 	lastErr := time.Time{}
+	expire := time.NewTicker(time.Second)
+	defer expire.Stop()
 	for {
 		var f source.Frame
 		select {
 		case <-ctx.Done():
+			for _, p := range pending {
+				replySnapErr(p.msg, events.SnapshotErrFailed, "camera stopped")
+			}
 			return
+		case p := <-snaps:
+			if unavailable {
+				replySnapErr(p.msg, events.SnapshotErrUnavailable, "vision-worker built without FFmpeg")
+			} else {
+				pending = append(pending, p)
+			}
+			continue
+		case now := <-expire.C:
+			pending = expireSnaps(pending, now)
+			continue
 		case f = <-frames:
+		}
+		if (!detecting && len(pending) == 0) || unavailable {
+			if dec != nil { // the last snapshot was served: stop decoding a health-only camera
+				dec.Close()
+				dec, codec = nil, ""
+			}
+			continue
 		}
 		if dec == nil || f.Codec != codec {
 			if !f.KeyFrame {
@@ -238,19 +309,25 @@ func (g *ingest) detectLoop(ctx context.Context, id string, tgt detectTarget, fr
 				dec.Close()
 			}
 			var err error
-			if dec, err = decode.New(f.Codec, g.det.cfg.InputW, g.det.cfg.InputH); err != nil {
+			if dec, err = decode.New(f.Codec, outW, outH); err != nil {
+				dec = nil
 				if errors.Is(err, decode.ErrUnavailable) {
-					log.Error("detection disabled for camera: binary built without FFmpeg", "err", err)
-					drain(ctx, frames)
-					return
+					if detecting {
+						log.Error("detection disabled for camera: binary built without FFmpeg", "err", err)
+					}
+					unavailable = true
+					for _, p := range pending {
+						replySnapErr(p.msg, events.SnapshotErrUnavailable, "vision-worker built without FFmpeg")
+					}
+					pending = nil
+					continue
 				}
 				log.Warn("decoder", "err", err)
-				dec = nil
 				continue
 			}
 			codec = f.Codec
 		}
-		keep := sampler.Keep(f.PTS)
+		keep := detecting && sampler.Keep(f.PTS)
 		img, err := dec.Decode(f, keep)
 		if err != nil {
 			if time.Since(lastErr) > 10*time.Second {
@@ -260,6 +337,9 @@ func (g *ingest) detectLoop(ctx context.Context, id string, tgt detectTarget, fr
 			dec.Close()
 			dec = nil
 			continue
+		}
+		if len(pending) > 0 {
+			pending = serveSnaps(dec, pending)
 		}
 		if img == nil {
 			continue
@@ -276,6 +356,66 @@ func (g *ingest) detectLoop(ctx context.Context, id string, tgt detectTarget, fr
 			latest <- img
 		}
 	}
+}
+
+// serveSnaps answers pending requests from the newest decoded picture; requests stay pending
+// until the decoder has produced one.
+func serveSnaps(dec decode.Decoder, pending []snapReq) []snapReq {
+	for i, p := range pending {
+		img, err := dec.Snapshot(p.w, p.h)
+		if errors.Is(err, decode.ErrNoPicture) {
+			return pending[i:]
+		}
+		if err != nil {
+			replySnapErr(p.msg, events.SnapshotErrFailed, err.Error())
+			continue
+		}
+		data, err := encodeJPEG(img, natsMaxJPEG)
+		if err != nil {
+			replySnapErr(p.msg, events.SnapshotErrFailed, err.Error())
+			continue
+		}
+		_ = p.msg.RespondMsg(&nats.Msg{Data: data, Header: nats.Header{
+			events.HeaderSourceSize: {fmt.Sprintf("%dx%d", img.SrcW, img.SrcH)},
+			events.HeaderCapturedAt: {img.PTS.UTC().Format("2006-01-02T15:04:05.000Z07:00")},
+		}})
+	}
+	return nil
+}
+
+func expireSnaps(pending []snapReq, now time.Time) []snapReq {
+	kept := pending[:0]
+	for _, p := range pending {
+		if now.After(p.deadline) {
+			replySnapErr(p.msg, events.SnapshotErrTimeout, "no picture decoded within 9 s (camera offline or no key frame)")
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return kept
+}
+
+func replySnapErr(m *nats.Msg, code, msg string) {
+	_ = m.RespondMsg(&nats.Msg{Header: nats.Header{events.HeaderSnapshotError: {code}, events.HeaderSnapshotMessage: {msg}}})
+}
+
+// encodeJPEG encodes packed RGB, lowering the quality until it fits in limit bytes.
+func encodeJPEG(img *decode.Image, limit int) ([]byte, error) {
+	rgba := image.NewRGBA(image.Rect(0, 0, img.W, img.H))
+	for i, j := 0, 0; i+2 < len(img.Pix); i, j = i+3, j+4 {
+		rgba.Pix[j], rgba.Pix[j+1], rgba.Pix[j+2], rgba.Pix[j+3] = img.Pix[i], img.Pix[i+1], img.Pix[i+2], 0xff
+	}
+	var buf bytes.Buffer
+	for q := 85; q >= 25; q -= 15 {
+		buf.Reset()
+		if err := jpeg.Encode(&buf, rgba, &jpeg.Options{Quality: q}); err != nil {
+			return nil, err
+		}
+		if buf.Len() <= limit {
+			return buf.Bytes(), nil
+		}
+	}
+	return nil, fmt.Errorf("snapshot larger than %d bytes even at low quality", limit)
 }
 
 func (g *ingest) inferLoop(ctx context.Context, id string, tgt detectTarget, latest <-chan *decode.Image, st *detectStats) {
@@ -330,16 +470,6 @@ func logStats(ctx context.Context, log *slog.Logger, st *detectStats) {
 			log.Info("detect", "sampled_fps", float64(st.sampled.Swap(0))/10, "inferred_fps", float64(n)/10,
 				"infer_ms", avg.Milliseconds(), "persons_per_frame", float64(dets)/float64(max(n, 1)),
 				"dropped", st.dropped.Swap(0), "errors", st.errs.Swap(0))
-		}
-	}
-}
-
-func drain(ctx context.Context, frames <-chan source.Frame) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-frames:
 		}
 	}
 }

@@ -109,12 +109,23 @@ curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
   "id": "cam-pedcam", "floor_id": "library-g", "name": "Pedestrian clip (relay)",
   "stream_url": "rtsp://mediamtx:8554/pedcam", "max_range_m": 25, "analytics_fps": 5,
   "pose": {"x": 32, "y": 2, "height_m": 6, "yaw_deg": 90, "tilt_deg": 35, "hfov_deg": 60, "image_w": 768, "image_h": 576}}'
-docker compose restart vision-worker   # a new camera joins the ownership mask at worker start (SPEC-009 notes)
+# the vision-worker picks up the new camera within 15 s (SPEC-012 REQ-012-5)
 ```
 
 Detection variables (vision-worker): `INFER_URL` (empty or `off` = health only), `INFER_MODEL` (default `person_detector`), `DETECT_MIN_SCORE` (default 0.45).
 
 Decoder tests need FFmpeg headers: `docker build --target gobuild-ffmpeg -t cv-gobuild-ffmpeg .` then run the test command below in `cv-gobuild-ffmpeg` with `go test -tags ffmpeg ./...`.
+
+## Calibration studio (SPEC-012)
+
+Open the map, then **Calibrate** next to a camera (or `http://localhost:8080/calibrate.html?camera=<id>`).
+
+- **Snapshot.** Real cameras show a frame grabbed from the relay by the vision-worker, at the camera's calibrated size. Simulated cameras show a synthetic render from their pose: floor grid, zones, walls 2.5 m high and red markers at wall ends.
+- **Point pairs.** Click a floor feature on the snapshot, then the same feature on the floor plan (or the other way round). Drag markers to move them; select a pair and press Delete to remove it. From 4 pairs on, the fit is computed as a dry run. It shows the RMS (good < 0.3 m, acceptable < 0.5 m), the error of each pair, a reprojected 1 m grid on the snapshot, and the fitted field of view on the plan. If a pair looks wrong, the studio says which one and what the RMS would be without it.
+- **Region of interest.** Outline the floor area to analyse. Detections with feet outside are ignored, and the field of view, coverage and cell ownership shrink to match.
+- **Save** stores the calibration and the ROI and shows coverage before and after. The vision-worker picks up camera changes, including new cameras, within 15 s without a restart.
+
+API: `GET /v1/cameras/{id}/snapshot`, `POST /v1/cameras/{id}/calibration?dry_run=true`, `PUT /v1/cameras/{id}/roi {"polygon": [{"x":0,"y":360}, ...]}` (an empty polygon means the whole image).
 
 ## Testing without a local Go toolchain
 

@@ -258,7 +258,7 @@ function renderCams() {
       what = st ? `<span class="sdot" style="color:${st.color}" aria-hidden="true">${st.icon}</span> ${st.label}` : 'no stream report';
       if (h && h.status === 'online') what += ` · ${fmt(h.fps, 0)} fps · ${h.width}×${h.height} ${escapeHTML(h.codec)}`;
     }
-    return `<li><span>${escapeHTML(c.name)}</span>
+    return `<li><span>${escapeHTML(c.name)}<a href="calibrate.html?camera=${encodeURIComponent(c.id)}" title="Open in the calibration studio">Calibrate</a></span>
     <span class="muted">${what}${c.calibration_error_m != null ? ` · ±${fmt(c.calibration_error_m, 2)} m` : ''}</span></li>`;
   }).join('');
 }

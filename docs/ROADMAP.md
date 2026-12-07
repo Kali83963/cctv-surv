@@ -34,7 +34,7 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 | 1.3 | MediaMTX relay + sync, RTSP `Source` with reconnect watchdog, camera health | [SPEC-009](specs/SPEC-009-rtsp-relay-source.md) | ✅ verified 2026-12-07 |
 | 1.4 | Decode (go-astiav) + Triton detector, DEIM D-FINE-S (`Detector` impl #2). D1–D3 decided: ADR-012/013/014 | [SPEC-010](specs/SPEC-010-decode-detector.md) | ✅ verified 2026-12-07 (CPU, OVMS; GPU/NVDEC in SPEC-011) |
 | 1.5 | Benchmark on real cameras and a GPU node. **Needs hardware** | [SPEC-011](specs/SPEC-011-benchmark.md) | ⏸ |
-| 1.6 | Calibration studio UI | [SPEC-012](specs/SPEC-012-calibration-studio.md) | ⬜ |
+| 1.6 | Calibration studio UI | [SPEC-012](specs/SPEC-012-calibration-studio.md) | ✅ verified 2026-12-07 |
 
 ## M2: MVP for one pilot building, phase 1 ⬜
 

@@ -4,6 +4,7 @@ package mapsvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -25,14 +26,25 @@ func invalid(format string, a ...any) error {
 // validID keeps camera IDs safe in NATS subjects and MediaMTX path names (REQ-009-2).
 var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+// Store is the persistence the service needs; *store.Store implements it.
+type Store interface {
+	GetCamera(ctx context.Context, id string) (*store.Camera, error)
+	UpsertCamera(ctx context.Context, c store.CameraRow, fovWKT string) error
+	SetCameraSecret(ctx context.Context, cameraID string, s store.SealedSecret) error
+	DeleteCameraSecret(ctx context.Context, cameraID string) error
+	UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fovWKT string) error
+	SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWKT string) error
+	ClipFOV(ctx context.Context, floorID, fovWKT string, pos geo.Point, maxRange float64) (json.RawMessage, error)
+}
+
 // Service is the map service.
 type Service struct {
-	st  *store.Store
+	st  Store
 	box *secrets.Box // nil: camera credentials are refused (ADR-011)
 }
 
 // New creates the service.
-func New(st *store.Store) *Service { return &Service{st: st} }
+func New(st Store) *Service { return &Service{st: st} }
 
 // WithSecrets enables storing camera credentials with box.
 func (s *Service) WithSecrets(box *secrets.Box) *Service { s.box = box; return s }
@@ -136,7 +148,14 @@ func (s *Service) UpsertCamera(ctx context.Context, in CameraInput) (*store.Came
 		}
 		sealed = &store.SealedSecret{Ciphertext: ct, Nonce: nonce}
 	}
-	fov := geo.FieldOfView(row.Homography, row.ImageW, row.ImageH, row.Position, row.MaxRangeM)
+	// The store keeps the ROI when the image size is unchanged (REQ-012-3); the FOV must use it too.
+	var roi geo.Polygon
+	if old, err := s.st.GetCamera(ctx, row.ID); err == nil && old.ImageW == row.ImageW && old.ImageH == row.ImageH {
+		roi = old.ROI
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	fov := geo.FieldOfViewROI(row.Homography, row.ImageW, row.ImageH, roi, row.Position, row.MaxRangeM)
 	wkt := ""
 	if fov != nil {
 		wkt = fov.WKT()
@@ -157,16 +176,24 @@ func (s *Service) UpsertCamera(ctx context.Context, in CameraInput) (*store.Came
 	return s.st.GetCamera(ctx, row.ID)
 }
 
-// CalibrationResult is returned by the calibration API. REQ-003-5
+// CalibrationResult is returned by the calibration API. REQ-003-5, REQ-012-2
 type CalibrationResult struct {
 	Homography geo.Homography `json:"homography"`
 	RMSErrorM  float64        `json:"rms_error_m"`
 	ErrorsM    []float64      `json:"errors_m"`
-	FOVWKT     string         `json:"-"`
+	// WithoutRMSM[i] is the RMS of the other pairs under a fit that excludes pair i (null for
+	// fewer than 5 pairs; -1 when the others are degenerate). Removing a wrong pair makes the
+	// rest fit well, so it identifies the culprit even when the full least-squares fit spreads
+	// its error over good pairs. REQ-012-2
+	WithoutRMSM []float64       `json:"without_rms_m"`
+	FOV         json.RawMessage `json:"fov"` // clipped like the stored FOV
+	DryRun      bool            `json:"dry_run"`
+	FOVWKT      string          `json:"-"`
 }
 
-// ComputeCalibration fits a homography from point pairs and derives the new FOV. Pure function.
-func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, pos geo.Point, maxRange float64) (CalibrationResult, error) {
+// ComputeCalibration fits a homography from point pairs and derives the new FOV over the ROI
+// (nil: the whole image). Pure function.
+func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, roi geo.Polygon, pos geo.Point, maxRange float64) (CalibrationResult, error) {
 	if len(points) < 4 {
 		return CalibrationResult{}, invalid("need at least 4 point pairs, got %d", len(points))
 	}
@@ -175,25 +202,93 @@ func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, pos geo
 		return CalibrationResult{}, invalid("%v", err)
 	}
 	errs, rms := geo.ReprojectionErrors(h, points)
-	res := CalibrationResult{Homography: h, RMSErrorM: rms, ErrorsM: errs}
-	if fov := geo.FieldOfView(h, imageW, imageH, pos, maxRange); fov != nil {
+	res := CalibrationResult{Homography: h, RMSErrorM: rms, ErrorsM: errs, WithoutRMSM: withoutEach(points)}
+	if fov := geo.FieldOfViewROI(h, imageW, imageH, roi, pos, maxRange); fov != nil {
 		res.FOVWKT = fov.WKT()
 	}
 	return res, nil
 }
 
-// Calibrate fits and stores a camera's homography.
-func (s *Service) Calibrate(ctx context.Context, cameraID string, points []geo.Correspondence) (*CalibrationResult, error) {
+// withoutEach returns, for each pair, the RMS of the other pairs fitted without it (5+ pairs).
+func withoutEach(points []geo.Correspondence) []float64 {
+	if len(points) < 5 {
+		return nil
+	}
+	out := make([]float64, len(points))
+	others := make([]geo.Correspondence, 0, len(points)-1)
+	for i := range points {
+		others = append(append(others[:0], points[:i]...), points[i+1:]...)
+		h, err := geo.FitHomography(others)
+		if err != nil {
+			out[i] = -1
+			continue
+		}
+		_, out[i] = geo.ReprojectionErrors(h, others)
+	}
+	return out
+}
+
+// Calibrate fits a camera's homography and, unless dryRun, stores it. REQ-003-5, REQ-012-2
+func (s *Service) Calibrate(ctx context.Context, cameraID string, points []geo.Correspondence, dryRun bool) (*CalibrationResult, error) {
 	cam, err := s.st.GetCamera(ctx, cameraID)
 	if err != nil {
 		return nil, err
 	}
-	res, err := ComputeCalibration(points, cam.ImageW, cam.ImageH, cam.Position, cam.MaxRangeM)
+	res, err := ComputeCalibration(points, cam.ImageW, cam.ImageH, cam.ROI, cam.Position, cam.MaxRangeM)
 	if err != nil {
 		return nil, err
+	}
+	if res.FOV, err = s.st.ClipFOV(ctx, cam.FloorID, res.FOVWKT, cam.Position, cam.MaxRangeM); err != nil {
+		return nil, err
+	}
+	res.DryRun = dryRun
+	if dryRun {
+		return &res, nil
 	}
 	if err := s.st.UpdateCalibration(ctx, cameraID, res.Homography, res.RMSErrorM, points, res.FOVWKT); err != nil {
 		return nil, err
 	}
 	return &res, nil
+}
+
+// MaxROIVertices bounds an ROI polygon. REQ-012-3
+const MaxROIVertices = 64
+
+// ValidateROI accepts an empty ROI (whole image) or 3–64 vertices inside the image with
+// non-zero area. REQ-012-3
+func ValidateROI(roi geo.Polygon, imageW, imageH int) error {
+	if len(roi) == 0 {
+		return nil
+	}
+	if len(roi) < 3 || len(roi) > MaxROIVertices {
+		return invalid("roi needs 3 to %d vertices, got %d", MaxROIVertices, len(roi))
+	}
+	for i, p := range roi {
+		if p.X < 0 || p.Y < 0 || p.X > float64(imageW) || p.Y > float64(imageH) {
+			return invalid("roi vertex %d (%.0f, %.0f) is outside the %dx%d image", i, p.X, p.Y, imageW, imageH)
+		}
+	}
+	if roi.Area() < 1 {
+		return invalid("roi has no area")
+	}
+	return nil
+}
+
+// SetROI validates and stores a camera's region of interest and recomputes its FOV. REQ-012-3
+func (s *Service) SetROI(ctx context.Context, cameraID string, roi geo.Polygon) (*store.Camera, error) {
+	cam, err := s.st.GetCamera(ctx, cameraID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateROI(roi, cam.ImageW, cam.ImageH); err != nil {
+		return nil, err
+	}
+	wkt := ""
+	if fov := geo.FieldOfViewROI(cam.Homography, cam.ImageW, cam.ImageH, roi, cam.Position, cam.MaxRangeM); fov != nil {
+		wkt = fov.WKT()
+	}
+	if err := s.st.SetROI(ctx, cameraID, roi, wkt); err != nil {
+		return nil, err
+	}
+	return s.st.GetCamera(ctx, cameraID)
 }

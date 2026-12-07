@@ -141,6 +141,34 @@ func TestFieldOfViewInFrontOfCamera(t *testing.T) {
 	}
 }
 
+// REQ-012-3: an ROI shrinks the footprint to the projection of that image region, and an
+// ROI that sees no ground has no footprint.
+func TestFieldOfViewROI(t *testing.T) {
+	c := testPose()
+	h := c.ImageToGround()
+	W, H := float64(c.ImageW-1), float64(c.ImageH-1)
+	full := FieldOfView(h, c.ImageW, c.ImageH, c.Position(), 20)
+	low := Polygon{{0, 0.7 * H}, {W, 0.7 * H}, {W, H}, {0, H}} // bottom 30% of the image
+	part := FieldOfViewROI(h, c.ImageW, c.ImageH, low, c.Position(), 20)
+	if len(part) < 3 || part.Area() >= full.Area() {
+		t.Fatalf("ROI footprint area %.1f, full %.1f", part.Area(), full.Area())
+	}
+	inside, _ := h.Project(W/2, 0.9*H)
+	if !part.Contains(inside) {
+		t.Fatalf("ground point of an ROI pixel %v not in ROI footprint", inside)
+	}
+	above, _ := h.Project(W/2, 0.3*H)
+	if part.Contains(above) || !full.Contains(above) {
+		t.Fatalf("ground point of a pixel outside the ROI %v: in ROI footprint %v, in full %v", above, part.Contains(above), full.Contains(above))
+	}
+	// A shallow camera sees sky in its top rows: an ROI there has no ground footprint.
+	sky := CameraPose{X: 0, Y: 0, HeightM: 3, YawDeg: 0, TiltDeg: 10, HFOVDeg: 90, ImageW: 1280, ImageH: 720}
+	band := Polygon{{0, 0}, {1279, 0}, {1279, 60}, {0, 60}}
+	if fov := FieldOfViewROI(sky.ImageToGround(), 1280, 720, band, sky.Position(), 20); fov != nil {
+		t.Fatalf("ROI above the horizon has footprint %v", fov)
+	}
+}
+
 // REQ-002-6
 func TestGrid(t *testing.T) {
 	g := NewGrid(0, 0, 10, 5, 0.5)

@@ -80,11 +80,17 @@ func (c CameraPose) ImageToGround() Homography {
 // Position returns the camera's floor position.
 func (c CameraPose) Position() Point { return Point{c.X, c.Y} }
 
-// FieldOfView samples the image border, projects each sample to the floor and returns
-// the footprint ring. Samples above the horizon are dropped; samples farther than
-// 3·maxRange are pulled in along their bearing. Final clipping to the range disc and
-// floor bounds is done in PostGIS. REQ-002-5
+// FieldOfView is the floor footprint of the whole image. REQ-002-5
 func FieldOfView(h Homography, w, hgt int, pos Point, maxRange float64) Polygon {
+	return FieldOfViewROI(h, w, hgt, nil, pos, maxRange)
+}
+
+// FieldOfViewROI is the floor footprint of an image region: the ROI (image pixels; nil or
+// fewer than 3 vertices means the whole image), clipped to the ground-visible half of the
+// image, densified, projected to the floor, with points farther than 3·maxRange pulled in
+// along their bearing. Final clipping to the range disc and floor bounds is done in PostGIS.
+// REQ-002-5, REQ-012-3
+func FieldOfViewROI(h Homography, w, hgt int, roi Polygon, pos Point, maxRange float64) Polygon {
 	W, H := float64(w-1), float64(hgt-1)
 	// Sign of w for a pixel known to see the ground (bottom centre).
 	_, _, w0 := h.Apply(W/2, H)
@@ -92,25 +98,34 @@ func FieldOfView(h Homography, w, hgt int, pos Point, maxRange float64) Polygon 
 		return nil
 	}
 	sign := math.Copysign(1, w0)
-	limit := 3 * maxRange
-	const steps = 24
-	var border []Point
-	edge := func(ax, ay, bx, by float64) {
-		for i := 0; i < steps; i++ {
-			t := float64(i) / steps
-			border = append(border, Point{ax + (bx-ax)*t, ay + (by-ay)*t})
+	region := roi
+	if len(region) < 3 {
+		region = Polygon{{0, 0}, {W, 0}, {W, H}, {0, H}}
+	}
+	// The horizon is the image line where w = h6·u + h7·v + h8 = 0; keep the side with
+	// sign·w ≥ eps (a small margin, so the kept points project to finite positions).
+	eps := 1e-6 * math.Abs(w0)
+	region = clipHalfPlane(region, sign*h[6], sign*h[7], sign*h[8]-eps)
+	if len(region) < 3 {
+		return nil
+	}
+	// Densify: the projection is not linear in image space, so long edges need samples.
+	step := math.Max(W, H) / 24
+	var samples []Point
+	for i, a := range region {
+		b := region[(i+1)%len(region)]
+		n := max(1, int(math.Ceil(Dist(a, b)/step)))
+		for k := 0; k < n; k++ {
+			t := float64(k) / float64(n)
+			samples = append(samples, Point{a.X + (b.X-a.X)*t, a.Y + (b.Y-a.Y)*t})
 		}
 	}
-	edge(0, 0, W, 0) // top
-	edge(W, 0, W, H) // right
-	edge(W, H, 0, H) // bottom
-	edge(0, H, 0, 0) // left
-
+	limit := 3 * maxRange
 	var ring Polygon
-	for _, px := range border {
+	for _, px := range samples {
 		X, Y, Wv := h.Apply(px.X, px.Y)
-		if Wv*sign <= 1e-9 {
-			continue // above horizon
+		if Wv*sign <= 0 {
+			continue // numerically on the horizon
 		}
 		p := Point{X / Wv, Y / Wv}
 		if d := Dist(p, pos); d > limit {
@@ -122,4 +137,28 @@ func FieldOfView(h Homography, w, hgt int, pos Point, maxRange float64) Polygon 
 		return nil
 	}
 	return ring
+}
+
+// clipHalfPlane keeps the part of polygon p where a·x + b·y + c ≥ 0 (Sutherland–Hodgman).
+func clipHalfPlane(p Polygon, a, b, c float64) Polygon {
+	val := func(q Point) float64 { return a*q.X + b*q.Y + c }
+	var out Polygon
+	for i, cur := range p {
+		prev := p[(i+len(p)-1)%len(p)]
+		vc, vp := val(cur), val(prev)
+		if vc >= 0 {
+			if vp < 0 {
+				out = append(out, lerpZero(prev, cur, vp, vc))
+			}
+			out = append(out, cur)
+		} else if vp >= 0 {
+			out = append(out, lerpZero(prev, cur, vp, vc))
+		}
+	}
+	return out
+}
+
+func lerpZero(a, b Point, va, vb float64) Point {
+	t := va / (va - vb)
+	return Point{a.X + (b.X-a.X)*t, a.Y + (b.Y-a.Y)*t}
 }

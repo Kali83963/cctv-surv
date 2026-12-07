@@ -20,6 +20,7 @@ type API struct {
 	svc   *mapsvc.Service
 	hub   *hub
 	relay *relaySyncer // nil when the relay is disabled
+	snap  requester    // NATS, for relay snapshots (REQ-012-1)
 }
 
 const maxRange = 31 * 24 * time.Hour
@@ -35,6 +36,8 @@ func (a *API) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/cameras/{id}", a.getCamera)
 	mux.HandleFunc("POST /v1/cameras", a.upsertCamera)
 	mux.HandleFunc("POST /v1/cameras/{id}/calibration", a.calibrate)
+	mux.HandleFunc("PUT /v1/cameras/{id}/roi", a.setROI)
+	mux.HandleFunc("GET /v1/cameras/{id}/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/jobs", a.listJobs)
 	mux.HandleFunc("POST /v1/onvif/probe", a.onvifProbe)
 	mux.HandleFunc("POST /v1/onvif/discover", a.onvifDiscover)
@@ -77,7 +80,7 @@ func (a *API) upsertCamera(w http.ResponseWriter, r *http.Request) {
 	respond(w, c, err)
 }
 
-// REQ-003-5
+// REQ-003-5; ?dry_run=true fits without storing (REQ-012-2)
 func (a *API) calibrate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Points []geo.Correspondence `json:"points"`
@@ -86,8 +89,26 @@ func (a *API) calibrate(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, err)
 		return
 	}
-	res, err := a.svc.Calibrate(r.Context(), r.PathValue("id"), in.Points)
+	dry, err := strconv.ParseBool(r.URL.Query().Get("dry_run"))
+	if err != nil && r.URL.Query().Get("dry_run") != "" {
+		respond(w, nil, fmt.Errorf("%w: dry_run must be true or false", mapsvc.ErrInvalid))
+		return
+	}
+	res, err := a.svc.Calibrate(r.Context(), r.PathValue("id"), in.Points, dry)
 	respond(w, res, err)
+}
+
+// REQ-012-3: PUT /v1/cameras/{id}/roi {"polygon": [{"x":..,"y":..}, ...]}; empty clears it.
+func (a *API) setROI(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Polygon geo.Polygon `json:"polygon"`
+	}
+	if err := decode(r, &in); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	c, err := a.svc.SetROI(r.Context(), r.PathValue("id"), in.Polygon)
+	respond(w, c, err)
 }
 
 // REQ-005-6

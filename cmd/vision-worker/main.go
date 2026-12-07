@@ -2,8 +2,9 @@
 // publishes per-frame detections to JetStream (SPEC-004).
 //
 // Simulated cameras produce detections (ADR-004). Real cameras are ingested through the
-// MediaMTX relay for health only until the detector lands (SPEC-009, SPEC-010).
-// Live mode follows wall-clock time; replay mode
+// MediaMTX relay (SPEC-009) and, with an inference server, decoded and detected (SPEC-010).
+// In live mode, camera changes (new cameras, calibrations, ROIs) are picked up within 15 s
+// without a restart (SPEC-012 REQ-012-5). Live mode follows wall-clock time; replay mode
 // processes a past time range as fast as possible, as recorded footage would be.
 //
 //	go run ./cmd/vision-worker                                  # live
@@ -125,7 +126,7 @@ func main() {
 	// server, also decode → detect → track → publish (REQ-010-3).
 	var ing *ingest
 	if relayURL := config.Env("RELAY_RTSP_URL", "rtsp://localhost:8554"); relayURL != "off" {
-		ing = newIngest(st, relayURL)
+		ing = newIngest(st, nc, relayURL)
 		if addr := config.Env("INFER_URL", ""); addr != "" && addr != "off" {
 			icfg := infer.DefaultConfig()
 			icfg.Model = config.Env("INFER_MODEL", icfg.Model)
@@ -150,22 +151,62 @@ func main() {
 			ing.run(ctx)
 		}()
 	}
-	floors, targets := waitForFloors(ctx, st, o)
-	if ing != nil {
-		ing.setTargets(targets)
+	// Each generation runs the floors as loaded; a camera change ends it and starts the next.
+	version, err := st.CameraConfigVersion(ctx)
+	if err != nil {
+		slog.Warn("camera configuration version", "err", err)
 	}
-	for _, f := range floors {
-		if len(f.Cameras) == 0 {
-			continue // real cameras only: driven by ingest
+	floors, targets := waitForFloors(ctx, st, o)
+	for ctx.Err() == nil {
+		if ing != nil {
+			ing.setTargets(targets)
 		}
-		wg.Add(1)
-		go func(f *pipeline.Floor) {
-			defer wg.Done()
-			runLive(ctx, js, f, o)
-		}(f)
+		gen, stopGen := context.WithCancel(ctx)
+		var gwg sync.WaitGroup
+		for _, f := range floors {
+			if len(f.Cameras) == 0 {
+				continue // real cameras only: driven by ingest
+			}
+			gwg.Add(1)
+			go func(f *pipeline.Floor) {
+				defer gwg.Done()
+				runLive(gen, js, f, o)
+			}(f)
+		}
+		version, floors, targets = waitForConfigChange(ctx, st, o, version)
+		stopGen()
+		gwg.Wait()
 	}
 	wg.Wait()
 	slog.Info("vision-worker stopped")
+}
+
+// configPoll is how often the worker checks for camera changes. REQ-012-5
+const configPoll = 15 * time.Second
+
+// waitForConfigChange blocks until the camera configuration fingerprint changes and the floors
+// reload, then returns the new state. It returns when ctx ends. REQ-012-5
+func waitForConfigChange(ctx context.Context, st *store.Store, o options, version string) (string, []*pipeline.Floor, map[string]detectTarget) {
+	t := time.NewTicker(configPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return version, nil, nil
+		case <-t.C:
+		}
+		v, err := st.CameraConfigVersion(ctx)
+		if err != nil || v == version {
+			continue
+		}
+		floors, targets, err := loadFloors(ctx, st, o)
+		if err != nil {
+			slog.Warn("reloading floors after a camera change; will retry", "err", err)
+			continue // version not advanced: retried at the next tick
+		}
+		slog.Info("camera configuration changed: floors reloaded", "floors", len(floors), "detecting_real", len(targets))
+		return v, floors, targets
+	}
 }
 
 // waitForFloors loads floors with detecting cameras, retrying until some exist (the stack may still be seeding).
@@ -209,7 +250,7 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 		for _, c := range fl.Cameras {
 			spec.Cameras = append(spec.Cameras, pipeline.CameraSpec{
 				ID: c.ID, H: c.Homography, Pos: c.Position, FOV: c.FOVPolygons(), MaxRange: c.MaxRangeM,
-				ImageW: c.ImageW, ImageH: c.ImageH, Pose: c.Pose, Simulated: c.Simulated,
+				ImageW: c.ImageW, ImageH: c.ImageH, Pose: c.Pose, Simulated: c.Simulated, ROI: c.ROI,
 				RealDetector: o.realDetect && !c.Simulated && c.StreamURL != "",
 			})
 		}

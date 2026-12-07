@@ -5,18 +5,70 @@ package decode
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/asticode/go-astiav"
 
 	"campusvision/internal/source"
 )
 
+// scaler converts decoded frames of one source geometry to RGB24 at one output size.
+type scaler struct {
+	sws  *astiav.SoftwareScaleContext
+	src  [3]int // w, h, pixel format the context was built for
+	dst  *astiav.Frame
+	w, h int
+}
+
+func (s *scaler) free() {
+	if s.sws != nil {
+		s.sws.Free()
+		s.sws = nil
+	}
+	if s.dst != nil {
+		s.dst.Free()
+		s.dst = nil
+	}
+}
+
+// toRGB scales frm to w×h RGB24, rebuilding the context when either geometry changes.
+func (s *scaler) toRGB(frm *astiav.Frame, w, h int, pts time.Time) (*Image, error) {
+	key := [3]int{frm.Width(), frm.Height(), int(frm.PixelFormat())}
+	if s.sws == nil || key != s.src || w != s.w || h != s.h {
+		s.free()
+		s.dst = astiav.AllocFrame()
+		s.dst.SetWidth(w)
+		s.dst.SetHeight(h)
+		s.dst.SetPixelFormat(astiav.PixelFormatRgb24)
+		if err := s.dst.AllocBuffer(1); err != nil {
+			return nil, fmt.Errorf("decode: allocating RGB frame: %w", err)
+		}
+		sws, err := astiav.CreateSoftwareScaleContext(key[0], key[1], frm.PixelFormat(), w, h,
+			astiav.PixelFormatRgb24, astiav.NewSoftwareScaleContextFlags(astiav.SoftwareScaleContextFlagBilinear))
+		if err != nil {
+			return nil, fmt.Errorf("decode: creating scaler: %w", err)
+		}
+		s.sws, s.src, s.w, s.h = sws, key, w, h
+	}
+	if err := s.sws.ScaleFrame(frm, s.dst); err != nil {
+		return nil, fmt.Errorf("decode: scaling: %w", err)
+	}
+	pix, err := s.dst.Data().Bytes(1)
+	if err != nil {
+		return nil, err
+	}
+	return &Image{W: w, H: h, Pix: pix, SrcW: key[0], SrcH: key[1], PTS: pts}, nil
+}
+
 type ffDecoder struct {
 	cc        *astiav.CodecContext
 	pkt       *astiav.Packet
-	frm, dst  *astiav.Frame
-	sws       *astiav.SoftwareScaleContext
-	swsSrc    [3]int // w, h, pixel format the scaler was built for
+	frm       *astiav.Frame
+	last      *astiav.Frame // reference to the newest decoded picture, for Snapshot
+	lastPTS   time.Time
+	haveLast  bool
+	model     scaler // analytics size
+	snap      scaler // snapshot size
 	outW, out int
 }
 
@@ -47,7 +99,7 @@ func New(codec string, outW, outH int) (Decoder, error) {
 		cc.Free()
 		return nil, fmt.Errorf("decode: opening %s decoder: %w", codec, err)
 	}
-	return &ffDecoder{cc: cc, pkt: astiav.AllocPacket(), frm: astiav.AllocFrame(), dst: astiav.AllocFrame(), outW: outW, out: outH}, nil
+	return &ffDecoder{cc: cc, pkt: astiav.AllocPacket(), frm: astiav.AllocFrame(), last: astiav.AllocFrame(), outW: outW, out: outH}, nil
 }
 
 func (d *ffDecoder) Decode(f source.Frame, convert bool) (*Image, error) {
@@ -67,8 +119,13 @@ func (d *ffDecoder) Decode(f source.Frame, convert bool) (*Image, error) {
 		if err != nil {
 			return img, fmt.Errorf("decode: receive frame: %w", err)
 		}
+		// Keep a reference (no copy) to the newest picture for Snapshot.
+		d.last.Unref()
+		if err := d.last.Ref(d.frm); err == nil {
+			d.haveLast, d.lastPTS = true, f.PTS
+		}
 		if convert {
-			img, err = d.toRGB(f)
+			img, err = d.model.toRGB(d.frm, d.outW, d.out, f.PTS)
 		}
 		d.frm.Unref()
 		if err != nil {
@@ -77,41 +134,17 @@ func (d *ffDecoder) Decode(f source.Frame, convert bool) (*Image, error) {
 	}
 }
 
-func (d *ffDecoder) toRGB(f source.Frame) (*Image, error) {
-	key := [3]int{d.frm.Width(), d.frm.Height(), int(d.frm.PixelFormat())}
-	if d.sws == nil || key != d.swsSrc {
-		if d.sws != nil {
-			d.sws.Free()
-		}
-		d.dst.Unref()
-		d.dst.SetWidth(d.outW)
-		d.dst.SetHeight(d.out)
-		d.dst.SetPixelFormat(astiav.PixelFormatRgb24)
-		if err := d.dst.AllocBuffer(1); err != nil {
-			return nil, fmt.Errorf("decode: allocating RGB frame: %w", err)
-		}
-		sws, err := astiav.CreateSoftwareScaleContext(key[0], key[1], d.frm.PixelFormat(), d.outW, d.out,
-			astiav.PixelFormatRgb24, astiav.NewSoftwareScaleContextFlags(astiav.SoftwareScaleContextFlagBilinear))
-		if err != nil {
-			return nil, fmt.Errorf("decode: creating scaler: %w", err)
-		}
-		d.sws, d.swsSrc = sws, key
+func (d *ffDecoder) Snapshot(w, h int) (*Image, error) {
+	if !d.haveLast {
+		return nil, ErrNoPicture
 	}
-	if err := d.sws.ScaleFrame(d.frm, d.dst); err != nil {
-		return nil, fmt.Errorf("decode: scaling: %w", err)
-	}
-	pix, err := d.dst.Data().Bytes(1)
-	if err != nil {
-		return nil, err
-	}
-	return &Image{W: d.outW, H: d.out, Pix: pix, SrcW: key[0], SrcH: key[1], PTS: f.PTS}, nil
+	return d.snap.toRGB(d.last, w, h, d.lastPTS) // Bytes copies into a fresh Go slice
 }
 
 func (d *ffDecoder) Close() {
-	if d.sws != nil {
-		d.sws.Free()
-	}
-	d.dst.Free()
+	d.model.free()
+	d.snap.free()
+	d.last.Free()
 	d.frm.Free()
 	d.pkt.Free()
 	d.cc.Free()

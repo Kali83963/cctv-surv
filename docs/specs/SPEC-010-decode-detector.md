@@ -4,7 +4,7 @@
 |---|---|
 | Status | Implemented (CPU dev path verified 2026-12-07; NVDEC, TensorRT and the GPU benchmark are in SPEC-011) |
 | Milestone | M1.4 |
-| Revisions | 2026-12-07 r1: initial draft. r2: D1–D3 decided (ADR-012, ADR-013, ADR-014); REQ-010-2 NMS replaced by DETR top-k post-processing. r3 (before implementation): dev server is OpenVINO Model Server over the same KServe v2 protocol (ADR-015); REQ-010-3 uses a push API (`Camera.Observe`) because real frames arrive asynchronously; D-FINE-S checkpoint from the official D-FINE release instead of the DEIM-trained one (see notes) |
+| Revisions | 2026-12-07 r1: initial draft. r2: D1–D3 decided (ADR-012, ADR-013, ADR-014); REQ-010-2 NMS replaced by DETR top-k post-processing. r3 (before implementation): dev server is OpenVINO Model Server over the same KServe v2 protocol (ADR-015); REQ-010-3 uses a push API (`Camera.Observe`) because real frames arrive asynchronously; D-FINE-S checkpoint from the official D-FINE release instead of the DEIM-trained one (see notes). r4 (after implementation): the "new camera needs a worker restart" gap was closed by SPEC-012 REQ-012-5 |
 
 ## 1. Context
 Plan §7. SPEC-009 delivers encoded frames. This spec turns them into `track.Detection`s behind the existing `pipeline.Detector` interface (ADR-004), so the tracker, projection, fusion and aggregation code stays unchanged.
@@ -47,6 +47,6 @@ Implemented 2026-12-07 on branch `m1-real-cameras`. Differences from the spec an
 - **CPU numbers (dev only, not a benchmark):** OVMS with one infer request takes about 0.4 s per inference, and three cameras share it at about 2.4 inferred fps each from 5 sampled fps. Mean capture-to-bus lag was 560 ms, within the aggregator's 2 s lateness.
 - **Known gaps:**
   - Detection runs on every real camera on a loaded floor, including the synthetic test patterns (wasted CPU, zero detections). A per-camera analytics on/off switch belongs to SPEC-012.
-  - A new camera joins the cell-ownership mask only when the worker restarts (SPEC-009 notes).
+  - A new camera joins the cell-ownership mask only when the worker restarts (SPEC-009 notes). Closed by SPEC-012 REQ-012-5 (r4).
   - Triton dynamic batching is configured (`config.pbtxt`) but the Go client sends one image per request. Cross-camera batching is measured in SPEC-011.
   - The `pedcam` pose is illustrative: map positions show that the chain works, not where those people were.

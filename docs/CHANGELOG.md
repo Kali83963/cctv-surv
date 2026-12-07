@@ -88,6 +88,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 - Docker: gofmt and vet clean, all tests pass with `-race`.
 - Full stack: `cam-testcam` online at 15 fps, 1280×720, h264. It recovered from a MediaMTX restart without restarting the worker, and the UI was checked in Chrome. See the SPEC-009 implementation notes.
 
+### 2026-12-07: M1.6 Calibration studio (SPEC-012)
+
+#### Decided
+- ADR-016:
+  - Calibration snapshots are grabbed from the relay by the vision-worker over NATS request-reply (`snap.<camera>`); simulated cameras get a synthetic render.
+  - Fits can be dry runs.
+  - Outlier hints replace RANSAC.
+  - The worker reloads camera changes live.
+
+#### Added
+- `GET /v1/cameras/{id}/snapshot`: a JPEG at the calibrated image size, with `X-Source-Size` and `X-Captured-At`. 409, 503 and 504 for a camera without a stream, no worker and no picture (REQ-012-1).
+- `internal/render`: synthetic snapshots for simulated cameras (floor grid, zones, 2.5 m walls, wall-end markers).
+- `decode.Decoder.Snapshot`: scales the newest decoded picture to any size with its own scaler. Worker runners subscribe to their camera's snapshot subject; health-only cameras decode on demand.
+- `POST /v1/cameras/{id}/calibration?dry_run=true`, plus `fov` (clipped GeoJSON) and `without_rms_m` in the result (REQ-012-2).
+- `PUT /v1/cameras/{id}/roi` and migration `0005_camera_roi`. The ROI shrinks the FOV (`geo.FieldOfViewROI` clips the region to the ground-visible half-plane) and filters detections by foot point before tracking. It is cleared when the image size changes (REQ-012-3). Cameras now return `roi` and `calibration_points`.
+- `web/calibrate.html` with `calibrate.js`, the studio:
+  - Snapshot and floor plan side by side; add, move and delete point pairs.
+  - Live RMS with a status label, per-pair errors and an outlier hint.
+  - Reprojected 1 m grid on the snapshot and the fitted FOV on the plan.
+  - ROI tool; save with coverage before and after (REQ-012-2..4).
+  - The map's camera list links to it.
+- The vision-worker polls a camera-configuration fingerprint every 15 s and rebuilds floors and detecting cameras on change, with no restart (REQ-012-5). This also closes the SPEC-009/010 gap where a new camera joined only after a restart.
+- Tests: `TestFieldOfViewROI`, `TestDryRunDoesNotStore`, `TestValidateROI`, `TestWithoutRMSIsolatesOutlier`, `TestROIFiltersDetections`, `TestSyntheticSnapshotDrawsFloor`, `TestSnapshotErrors`, `TestSnapshot` (`-tags ffmpeg`).
+
+#### Changed
+- `geo.FieldOfView` clips the image to the horizon exactly instead of dropping samples above it, so footprints reach the range limit along the horizon.
+- `mapsvc.Service` depends on a narrow `Store` interface (`*store.Store` implements it).
+- `vision-worker` merges detection and snapshots into one frame loop per camera.
+
+#### Verified
+- Docker: gofmt and vet clean; all tests pass with `-race`, and with `-tags ffmpeg`.
+- Chrome: calibrating `cam-entrance` against its synthetic snapshot (8 clicked pairs) gave ±0.03 m RMS and matched the pose homography within 4.4 cm. A 5 m outlier was flagged alone.
+- An ROI cut the camera's owned cells from 238 to 114 (coverage 85.2% → 84.9%), and the worker reloaded within 15 s.
+- Snapshots work from a detecting camera, from health-only cameras (0.46–1.16 s), and return 503 with no worker.
+
 ### 2026-12-07: M1.4 Decode and person detector on real streams (SPEC-010)
 
 #### Decided

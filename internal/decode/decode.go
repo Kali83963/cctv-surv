@@ -17,6 +17,9 @@ import (
 // ErrUnavailable is returned by New when the binary was built without the ffmpeg tag.
 var ErrUnavailable = errors.New("video decoding not built in (build with -tags ffmpeg)")
 
+// ErrNoPicture is returned by Snapshot before the decoder has produced a picture.
+var ErrNoPicture = errors.New("no picture decoded yet")
+
 // Image is a decoded frame scaled to W×H, packed RGB24 (len(Pix) == W*H*3).
 type Image struct {
 	W, H       int
@@ -31,6 +34,9 @@ type Decoder interface {
 	// frames); only when convert is true is the resulting picture scaled to RGB and returned.
 	// It returns nil when no picture is ready or convert is false.
 	Decode(f source.Frame, convert bool) (*Image, error)
+	// Snapshot scales the most recently decoded picture to w×h RGB, whether or not it was
+	// converted (SPEC-012 REQ-012-1). PTS is that picture's.
+	Snapshot(w, h int) (*Image, error)
 	Close()
 }
 

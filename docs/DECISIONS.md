@@ -150,3 +150,22 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - Dev measures function, not performance. Latency and throughput are measured on Triton/TensorRT on an L4 (SPEC-011).
   - The two servers differ in features the client does not use: Triton's dynamic batching and CUDA shared memory. The client sends one frame per request and relies on server-side dynamic batching in production.
   - A CI job against Triton (CPU build) is an M2 task, to catch protocol drift.
+
+## ADR-016: Calibration snapshots come from the relay through the vision-worker; the worker reloads camera changes live
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-012 D1–D4)
+- **Context:**
+  - The calibration studio needs a still image in the same pixel space as the homography: the analytics stream scaled to the camera's calibrated `image_w × image_h`.
+  - The api-gateway is a static, cgo-free binary. Only the vision-worker image has FFmpeg (ADR-014), and it already reads every camera from the relay (ADR-009).
+  - ONVIF `GetSnapshotUri` returns the main profile's resolution, often a different aspect ratio from the analytics sub-stream. Using it would require storing each device's ONVIF address and credentials, which SPEC-008 deliberately avoids.
+  - Until now the worker loaded cameras only at start-up, so calibrations and new cameras did not reach analytics until a restart.
+- **Decision:**
+  - The gateway asks for a snapshot over NATS request-reply on `snap.<camera-id>`. Only the runner ingesting that camera subscribes, so with several workers exactly one answers, and "no responders" means nobody ingests the camera. The runner decodes until it has a picture (starting a decoder on demand for health-only cameras), scales it to the requested size and replies with a JPEG. Nothing is stored.
+  - Simulated cameras get a synthetic render from their true pose, drawn by the gateway in pure Go.
+  - `POST /v1/cameras/{id}/calibration?dry_run=true` returns the fit without storing it.
+  - The plan's RANSAC fit (§8.2) is replaced by explicit outlier hints in the studio. The fit returns, for each pair, the RMS of the other pairs fitted without it (`without_rms_m`). A pair whose removal makes the rest fit is flagged with that RMS. The installer picks every point, so removing a bad one is quick and explicit; RANSAC would silently discard points.
+  - The worker polls a camera-configuration fingerprint (count and latest `updated_at`) every 15 s. When it changes, the worker rebuilds the floors and restarts the detecting cameras whose pipeline changed.
+- **Consequences:**
+  - A snapshot costs one key-frame interval of decoding on a health-only camera (typically 1–4 s).
+  - NATS's default 1 MB message limit bounds the JPEG. The worker lowers the JPEG quality until the image fits.
+  - Rebuilding a floor restarts its trackers and the simulated world (dev only). Track IDs of the affected cameras restart after a calibration change. Tracks are anonymous and per-camera, so the aggregator does not notice.
+  - The snapshot endpoint exposes camera images. It needs authentication and audit logging with the rest of the API in M2.

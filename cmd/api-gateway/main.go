@@ -61,7 +61,7 @@ func main() {
 	if box == nil {
 		slog.Warn("CV_SECRET_KEY not set: cameras with credentials will be refused (ADR-011)")
 	}
-	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub}
+	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
 		api.relay = newRelaySyncer(st, relayAPI, box)
 		go api.relay.run(ctx)
