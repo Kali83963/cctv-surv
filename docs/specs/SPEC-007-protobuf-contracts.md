@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Approved |
+| Status | Implemented: verified 2026-12-07 |
 | Milestone | M1.1 |
 | Revisions | 2026-12-07 r1: initial |
 
@@ -27,3 +27,24 @@ ADR-001 deferred protobuf. Real cameras multiply the event volume, and M0 showed
 Schema registry, `buf breaking` in CI (M2 with CI).
 
 ## 6. Implementation notes
+- **Wire encoding.**
+  - Coordinates are fixed-point integers at the REQ-004-8 precision, using zig-zag `sint32`:
+    - bbox and foot point in 0.1 px
+    - world position in mm, velocity in mm/s
+    - confidence ×1000
+  - This is lossless for pipeline output, which is already rounded. A value that is not rounded loses whatever lies beyond that precision.
+  - The fixed-point form is why a typical 15-detection batch is **656 B against 2,315 B of JSON (28%)**. The test gate is 50%.
+- **Generation and tooling.**
+  - `scripts/gen-proto.sh` installs pinned `buf` v1.76.0 and `protoc-gen-go` v1.36.12 (matching `google.golang.org/protobuf` in go.mod) inside `golang:1`.
+  - It runs `buf lint` (STANDARD), `buf format --exit-code` and `buf generate`.
+  - Generated code goes in `internal/gen/eventsv1` and is committed.
+  - `buf breaking` belongs in CI (M2).
+- **Control messages.** `Control.kind` is a `ControlKind` enum (`CONTROL_KIND_JOB_END`), as STANDARD lint requires. The domain struct keeps the string `"job_end"`, and the codec maps between them. Unknown kinds fail to encode or decode.
+- **Fallback format.**
+  - The vision-worker has `-event-format proto|json` (env `EVENT_FORMAT`, default `proto`) for rollback.
+  - Rolling upgrade order: aggregators first (they read both formats), then workers.
+- **Content-Type** is decided by header only. Protobuf bytes under no header or a JSON header fail as JSON, by design, rather than being sniffed.
+- **Verified** (Docker, full stack):
+  - Live messages carry `Content-Type: application/x-protobuf`, and live totals match ground truth (65 = 65).
+  - The same hour was replayed twice with seed 42, once as legacy JSON and once as protobuf. Both jobs finished `done`, and their 1-minute time series were **byte-identical** (same SHA-1).
+  - Replay wall time fell from 36.9 s to 25.5 s (98× → 141× real time).

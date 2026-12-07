@@ -5,6 +5,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-07: M1.1 Protobuf event contracts (SPEC-007)
+
+#### Added
+- `api/proto/campusvision/events/v1/events.proto`: `DetectionBatch`, `Detection` (fixed-point integer coordinates), `Control` (with a `ControlKind` enum). Also `buf.yaml` (STANDARD lint), `buf.gen.yaml`, and `scripts/gen-proto.sh`, which runs pinned buf and protoc-gen-go in Docker. Generated code is in `internal/gen/eventsv1` (REQ-007-1).
+- `internal/events/codec.go`: `EncodeBatch/DecodeBatch` and `EncodeControl/DecodeControl`. The domain structs are unchanged (REQ-007-2).
+- vision-worker `-event-format proto|json` (env `EVENT_FORMAT`).
+- Tests: `TestBatchRoundTrip`, `TestControlRoundTrip`, `TestProtobufSmallerThanJSON` (28%), `TestDecodeAcceptsLegacyJSON`.
+
+#### Changed
+- The vision-worker publishes protobuf with NATS header `Content-Type: application/x-protobuf`. The aggregator decodes by header and still accepts JSON (REQ-007-3). `LiveFrame` stays JSON (REQ-007-5).
+- ADR-001 is updated, and CLAUDE.md conventions now point to the proto file.
+
+#### Verified
+- Docker: gofmt, vet and buf lint clean; all tests pass with `-race`.
+- Full stack:
+  - Live totals still match ground truth.
+  - A JSON replay and a protobuf replay of the same hour (seed 42) produced byte-identical analytics.
+  - Replay throughput rose from 98× to 141× real time (REQ-007-4).
+
 ### 2026-12-07: M1.2 ONVIF onboarding and encrypted camera credentials (SPEC-008); detector decisions
 
 #### Decided

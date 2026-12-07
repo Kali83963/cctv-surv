@@ -1,5 +1,6 @@
 // Package events defines the message contracts between services and their NATS subjects.
-// JSON with a schema version field (ADR-001); protobuf replaces this in SPEC-007.
+// Domain structs are encoded as protobuf on the wire (codec.go, SPEC-007), legacy JSON is
+// still accepted, and LiveFrame stays JSON for browsers (REQ-007-5).
 package events
 
 import "strings"

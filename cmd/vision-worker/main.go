@@ -14,7 +14,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -24,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"campusvision/internal/bus"
@@ -43,11 +43,12 @@ type options struct {
 	from, to  time.Time
 	replay    bool
 	replaySpd float64
+	format    events.Format
 }
 
 func main() {
 	var o options
-	var tzName, from, to string
+	var tzName, from, to, format string
 	flag.StringVar(&o.floor, "floor", "", "only run this floor (default: all floors with simulated cameras)")
 	flag.Float64Var(&o.fps, "fps", 5, "analytics frames per second")
 	flag.Float64Var(&o.scale, "scale", 1, "simulated population multiplier")
@@ -56,9 +57,14 @@ func main() {
 	flag.StringVar(&from, "replay-from", "", "replay mode: start time (RFC3339)")
 	flag.StringVar(&to, "replay-to", "", "replay mode: end time (RFC3339)")
 	flag.Float64Var(&o.replaySpd, "replay-speed", 0, "replay speed multiple of real time (0 = as fast as possible)")
+	flag.StringVar(&format, "event-format", config.Env("EVENT_FORMAT", string(events.FormatProto)),
+		"detection event wire format: proto, or json for rollback (SPEC-007)")
 	flag.Parse()
 
 	var err error
+	if o.format, err = events.ParseFormat(format); err != nil {
+		fatal("bad -event-format", err)
+	}
 	if o.tz, err = time.LoadLocation(tzName); err != nil {
 		fatal("bad -tz", err)
 	}
@@ -188,13 +194,18 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 	return out, nil
 }
 
-func publish(ctx context.Context, js jetstream.JetStream, batches []events.DetectionBatch) (owned int, err error) {
+// eventMsg wraps an encoded event with its Content-Type header. REQ-007-3
+func eventMsg(subject string, data []byte, f events.Format) *nats.Msg {
+	return &nats.Msg{Subject: subject, Data: data, Header: nats.Header{events.HeaderContentType: {f.ContentType()}}}
+}
+
+func publish(ctx context.Context, js jetstream.JetStream, f events.Format, batches []events.DetectionBatch) (owned int, err error) {
 	for _, b := range batches {
-		data, err := json.Marshal(b)
+		data, err := events.EncodeBatch(b, f)
 		if err != nil {
 			return owned, err
 		}
-		if _, err := js.PublishAsync(events.DetectionSubject(b.SiteID, b.FloorID, b.CameraID), data); err != nil {
+		if _, err := js.PublishMsgAsync(eventMsg(events.DetectionSubject(b.SiteID, b.FloorID, b.CameraID), data, f)); err != nil {
 			return owned, err
 		}
 		for _, d := range b.Detections {
@@ -242,7 +253,7 @@ func runLive(ctx context.Context, js jetstream.JetStream, f *pipeline.Floor, o o
 				slog.Error("tick", "floor", f.FloorID, "err", err)
 				continue
 			}
-			n, err := publish(ctx, js, batches)
+			n, err := publish(ctx, js, o.format, batches)
 			if err != nil {
 				slog.Error("publish", "floor", f.FloorID, "err", err)
 				continue
@@ -273,7 +284,7 @@ func runReplay(ctx context.Context, st *store.Store, js jetstream.JetStream, f *
 		if err != nil {
 			return err
 		}
-		if _, err := publish(ctx, js, batches); err != nil {
+		if _, err := publish(ctx, js, o.format, batches); err != nil {
 			return err
 		}
 		if !t.Before(nextProgress) {
@@ -291,9 +302,12 @@ func runReplay(ctx context.Context, st *store.Store, js jetstream.JetStream, f *
 	case <-time.After(30 * time.Second):
 		return fmt.Errorf("timed out waiting for publish acks")
 	}
-	ctl, _ := json.Marshal(events.Control{V: events.SchemaVersion, Kind: events.ControlJobEnd, SiteID: f.SiteID,
-		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli()})
-	if _, err := js.Publish(ctx, events.ControlSubject(f.SiteID, f.FloorID), ctl); err != nil {
+	ctl, err := events.EncodeControl(events.Control{V: events.SchemaVersion, Kind: events.ControlJobEnd, SiteID: f.SiteID,
+		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli()}, o.format)
+	if err != nil {
+		return err
+	}
+	if _, err := js.PublishMsg(ctx, eventMsg(events.ControlSubject(f.SiteID, f.FloorID), ctl, o.format)); err != nil {
 		return err
 	}
 	_ = st.SetJobProgress(ctx, jobID, 1, "aggregating")

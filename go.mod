@@ -8,6 +8,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/nats-io/nats.go v1.56.0
 	github.com/pion/rtp v1.10.6
+	google.golang.org/protobuf v1.36.12
 )
 
 require (

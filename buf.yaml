@@ -1,0 +1,10 @@
+# buf configuration (SPEC-007 REQ-007-1). Run through scripts/gen-proto.sh (Docker, no local toolchain).
+version: v2
+modules:
+  - path: api/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

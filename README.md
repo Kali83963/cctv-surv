@@ -91,6 +91,16 @@ docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -v cv-gobuild:/root/.cach
 
 Replay through the compose image: `docker compose --profile app run --rm vision-worker -replay-from ... -replay-to ...`.
 
+## Event contracts (protobuf)
+
+Events are defined in [events.proto](api/proto/campusvision/events/v1/events.proto). After editing it, lint and regenerate `internal/gen/eventsv1` in Docker:
+
+```bash
+docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -w /src golang:1 sh scripts/gen-proto.sh
+```
+
+Workers publish protobuf by default. `EVENT_FORMAT=json` (or `-event-format json`) falls back to JSON. Aggregators read both formats, so upgrade aggregators before workers.
+
 ## Upgrading the dev stream
 
 NATS cannot change a stream's retention policy in place. If the aggregator logs a stream error after ADR-008, delete the stream once:

@@ -9,6 +9,11 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Context:** The plan specifies protobuf/buf for event contracts. The dev machine has no `protoc`/`buf`. M0 needs to move fast.
 - **Decision:** Events are Go structs in `internal/events`, serialised as JSON with a `v` schema version field. Subjects are defined only in that package.
 - **Consequences:** Messages are about 3–5× larger. This is fine at M0 volumes. Migrating means swapping the codec in one package (SPEC-007).
+- **Update 2026-12-07 (SPEC-007, M1.1):**
+  - Implemented. Detection and control events are protobuf with integer fixed-point coordinates, sent with header `Content-Type: application/x-protobuf`.
+  - A typical batch is 28% of the JSON size.
+  - Consumers still accept JSON. `LiveFrame` stays JSON.
+  - `buf` and `protoc-gen-go` run in Docker through `scripts/gen-proto.sh`.
 
 ## ADR-002: Server-Sent Events for live push in M0
 - **Date:** 2026-12-07 · **Status:** Accepted

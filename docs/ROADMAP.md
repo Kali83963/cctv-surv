@@ -29,7 +29,7 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 
 | # | Task | Spec | Status |
 |---|---|---|---|
-| 1.1 | Protobuf contracts with buf, replacing JSON events with legacy JSON still accepted (ADR-001) | [SPEC-007](specs/SPEC-007-protobuf-contracts.md) | ⬜ |
+| 1.1 | Protobuf contracts with buf, replacing JSON events with legacy JSON still accepted (ADR-001) | [SPEC-007](specs/SPEC-007-protobuf-contracts.md) | ✅ verified 2026-12-07 |
 | 1.2 | ONVIF discovery and probe, encrypted camera credentials | [SPEC-008](specs/SPEC-008-onvif-onboarding.md) | ✅ verified 2026-12-07 (fake device; real vendors in SPEC-011) |
 | 1.3 | MediaMTX relay + sync, RTSP `Source` with reconnect watchdog, camera health | [SPEC-009](specs/SPEC-009-rtsp-relay-source.md) | ✅ verified 2026-12-07 |
 | 1.4 | Decode (go-astiav) + Triton detector, DEIM D-FINE-S (`Detector` impl #2). D1–D3 decided: ADR-012/013/014 | [SPEC-010](specs/SPEC-010-decode-detector.md) | ⬜ |
