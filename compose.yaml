@@ -37,6 +37,9 @@ services:
       DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
       SEED_FILE: /deploy/seed/demo-campus.json
       NATS_URL: nats://nats:4222
+      # Camera credential key (ADR-011). This default is a public DEV-ONLY key: set CV_SECRET_KEY
+      # in the environment for any real deployment (openssl rand -base64 32).
+      CV_SECRET_KEY: ${CV_SECRET_KEY:-+rKUeZVhgKa0hmjyTKBS+/j3VofV/AsjtFcL6rvXK10=}
       RELAY_API_URL: http://mediamtx:9997
       RELAY_RTSP_URL: rtsp://mediamtx:8554
     ports: ["8080:8080"]

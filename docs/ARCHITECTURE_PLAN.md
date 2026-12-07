@@ -95,9 +95,9 @@ A platform that:
 | RTSP client | `github.com/bluenviron/gortsplib` | Pure Go, production grade, supports H.264 and H.265. |
 | Stream relay (optional) | **MediaMTX** (Go) | Re-streams cameras so the UI and many consumers share one camera connection. Many cameras allow only 2–4 sessions. |
 | ONVIF | `github.com/use-go/onvif` (or a small in-house client) | Discovery, profiles, stream URIs, PTZ position, device time. |
-| Video decode | **GStreamer through `go-gst`** with `nvv4l2decoder`/`nvh264dec` (NVDEC), or FFmpeg/libav through cgo | Hardware decode is required at scale. Software decode of 1080p H.264 uses a CPU core per few streams. |
+| Video decode | **GStreamer through `go-gst`** with `nvv4l2decoder`/`nvh264dec` (NVDEC), or FFmpeg/libav through cgo. **Decided: go-astiav / FFmpeg 7 (ADR-014)** | Hardware decode is required at scale. Software decode of 1080p H.264 uses a CPU core per few streams. |
 | Inference server | **NVIDIA Triton Inference Server** with **TensorRT** FP16/INT8 engines | Dynamic batching across cameras, model versioning, metrics. Go client over gRPC with CUDA shared memory. |
-| Detection model | **YOLO-family person detector** (e.g. YOLOv8/v11-s/m) or **RT-DETR**, fine-tuned on overhead CCTV angles | Good accuracy/speed trade-off. Check licences: Ultralytics YOLO is AGPL, so for a commercial product buy their licence or use Apache-licensed alternatives such as RT-DETR or YOLOX. |
+| Detection model | **YOLO-family person detector** (e.g. YOLOv8/v11-s/m) or **RT-DETR**, fine-tuned on overhead CCTV angles | Good accuracy/speed trade-off. Check licences: Ultralytics YOLO is AGPL, so for a commercial product buy their licence or use Apache-licensed alternatives such as RT-DETR or YOLOX. **Decided: DEIM D-FINE-S, Apache-2.0, COCO weights; D-FINE-N for edge (ADR-012)** |
 | Dense-crowd model | **Density-map counting** (e.g. DM-Count, P2PNet-style) | Box detectors miss people in heavy occlusion (> ~3–4 people/m²). Switch per camera or zone. |
 | Tracker | **ByteTrack** (or OC-SORT), **implemented in Go** | CPU-light (Kalman filter + Hungarian matching). Needs no GPU and fits in the worker. |
 | Event bus | **NATS JetStream** (Kafka at very large scale) | Simple to run, has leaf nodes for edge-to-core with store-and-forward, and subject-based sharding. |

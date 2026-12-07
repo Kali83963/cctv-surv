@@ -5,6 +5,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-07: M1.2 ONVIF onboarding and encrypted camera credentials (SPEC-008); detector decisions
+
+#### Decided
+- **D1:** person detector DEIM D-FINE-S, Apache-2.0 with COCO-only weights (10M params, 49.0 COCO AP, 3.49 ms on a T4). D-FINE-N (4M) is the CPU/Jetson fallback. DEIMv2 (custom licence, DINOv3-derived), Objects365 checkpoints and CrowdHuman/MOT-trained weights are rejected on licence grounds (ADR-012).
+- **D2:** an NVIDIA L4 server for the pilot; CPU Triton for dev functional tests (ADR-013).
+- **D3:** go-astiav / FFmpeg 7 for decoding, in a separate cgo image (ADR-014).
+- SPEC-010 r2 is approved: DETR top-k post-processing replaces NMS.
+
+#### Added
+- **`internal/onvif`:**
+  - SOAP 1.2 client with WS-Security PasswordDigest and device clock-offset correction (REQ-008-2).
+  - Device probe: device info, capabilities, profiles, stream and snapshot URIs, and main/analytics recommendation (REQ-008-3).
+  - WS-Discovery probe and parser with dedupe (REQ-008-1).
+- **`internal/secrets`:** AES-256-GCM camera credentials keyed by `CV_SECRET_KEY`, with the camera ID as additional authenticated data. Migration `0004_camera_secrets` (REQ-008-5, ADR-011).
+- **`POST /v1/onvif/probe`** (401 / 422 / 502 mapping) and **`POST /v1/onvif/discover`** (REQ-008-4).
+- **`POST /v1/cameras`:**
+  - accepts write-only `username`/`password` and `clear_credentials`
+  - responses carry `has_credentials`
+  - relay sync injects decrypted credentials into the source URL (REQ-008-5)
+- **Dev MediaMTX:** a credential-protected synthetic camera `securecam`, with per-path read permissions (ADR-010 update).
+- Tests:
+  - `onvif`: `TestPasswordDigest`, `TestProbeAgainstFakeDevice`, `TestClockOffsetApplied`, `TestProbeWrongPassword`, `TestDeviceURL`, `TestParseProbeMatches`, `TestRecommendFallsBackToMain`
+  - `secrets`: `TestSealOpen`, `TestNoKeyRejects`
+  - `mapsvc`: `TestStreamURLWithUserInfoRejected`, `TestCredentialsWithoutKeyRejected`
+  - `relay`: `TestSyncWithRedactedCredentials`
+
+#### Changed
+- `stream_url` must be `rtsp(s)://` without user info (REQ-008-5).
+
+#### Fixed
+- Relay sync re-patched credentialed paths every 30 s, because MediaMTX redacts credentials when listing. Sync now remembers the applied source.
+
+#### Verified
+- Docker: gofmt and vet clean, all tests pass with `-race`.
+- Full stack: the credentialed camera streams through the relay. Wrong and corrected passwords behave as expected. No secrets appear in API responses, logs or the DB. See the SPEC-008 implementation notes for details and known gaps (relay 401 shown as 404, probe SSRF before auth).
+
 ### 2026-12-07: M1.3 RTSP relay, source and camera health (SPEC-009)
 
 #### Added

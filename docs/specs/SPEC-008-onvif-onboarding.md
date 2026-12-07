@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Approved |
+| Status | Implemented: verified 2026-12-07 (no physical camera yet) |
 | Milestone | M1.2 |
 | Revisions | 2026-12-07 r1: initial |
 
@@ -33,3 +33,30 @@ Media service version 1 (`ver10/media`) for M1. Media2 (`ver20`, H.265 profiles)
 PTZ, events/analytics services, Media2, certificate-based auth, Vault integration (M2).
 
 ## 6. Implementation notes
+- **Packages:**
+  - `internal/onvif`: `soap.go` (envelope, PasswordDigest, faults), `device.go` (Probe, DeviceURL, Recommend, StripUserInfo), `discovery.go` (Probe message, ParseProbeMatches, Merge, Discover).
+  - `internal/secrets`: AES-256-GCM `Box`, with the camera ID as additional authenticated data.
+  - Migration `0004_camera_secrets`.
+  - Generic `call[T]` decodes `Body/<any>` by local name. The tests use the vendor prefixes `SOAP-ENV`, `env` and `d`.
+- **Additions beyond the spec:**
+  - **Media XAddr host rewrite.** Cameras behind NAT advertise their internal IP in `GetCapabilities`. If the media XAddr host differs from the host the caller used, the probe keeps the XAddr path but uses the caller's host and scheme. Stream URIs are still reported exactly as returned (REQ-008-6), except that embedded user info is removed (REQ-008-5).
+  - **Recommendation rules.** Profiles without a stream URI are skipped, and H.264/H.265 profiles are preferred over JPEG/MPEG4.
+  - **`clear_credentials: true`** on `POST /v1/cameras` deletes stored credentials. An empty `username` keeps the existing ones.
+  - **`has_credentials`** in camera responses.
+  - `stream_url` must be `rtsp://` or `rtsps://` with a host.
+- **API status codes:**
+  - Probe: 401 for `NotAuthorized` faults or HTTP 401; 422 for other faults (including a non-ONVIF HTTP server); 502 when unreachable; 400 for a bad address.
+  - Discover: timeout defaults to 3 s, capped at 15 s.
+- **Dev key.** compose sets `CV_SECRET_KEY` to a public dev-only default (`${CV_SECRET_KEY:-…}`). Real deployments must override it. Without a key the gateway logs a warning and refuses credentials with 400.
+- **MediaMTX redacts credentials** when listing paths. Without handling, relay sync re-patched credentialed paths every 30 s. Fixed by remembering the applied source (`relay_test.go: TestSyncWithRedactedCredentials`). After a gateway restart, each credentialed path is re-applied once.
+- **Known gaps (follow-ups):**
+  1. **Wrong camera password.** The worker's health shows the relay's `404 Not Found`. The real cause (`401` from the camera) is only in the MediaMTX log. Surfacing relay source errors in camera health is an M2 task (MediaMTX `/v3/paths/get`).
+  2. **The probe endpoint can reach any host the gateway can reach (SSRF).** The API is unauthenticated in dev. Before deployment it needs authentication (M2, Keycloak) and an allow-list of camera subnets.
+  3. **No physical camera has been probed yet.** The protocol is verified against a fake device built from the ONVIF schemas. Checking real vendors (Hikvision, Dahua, Axis) is part of SPEC-011.
+- **Verified** (Docker, full stack):
+  - Credentials in `stream_url` → 400, and the password is not echoed.
+  - `cam-securecam` registered with username/password → 200 with `has_credentials: true` and no password in the response. The DB holds 45 B of ciphertext and a 12 B nonce, with no plaintext.
+  - The relay pulled the credential-protected path (anonymous read → 401), and the camera came online at 10 fps, 640×360.
+  - With a wrong password the camera went offline. After correcting the password it came back online.
+  - Probe status codes behaved as listed above, and discover returned an empty list with a note.
+  - `grep` for the passwords across all service logs found 0 hits.

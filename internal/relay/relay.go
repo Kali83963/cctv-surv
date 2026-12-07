@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,11 +26,56 @@ func PathName(cameraID string) string { return Prefix + cameraID }
 type Client struct {
 	BaseURL string // e.g. http://mediamtx:9997
 	HTTP    *http.Client
+
+	// MediaMTX redacts credentials when listing paths ("rtsp://<redacted>:<redacted>@host/..."),
+	// so a credentialed source can never compare equal. applied remembers the exact source this
+	// client last set per path; a redacted match plus an identical applied source means unchanged.
+	mu      sync.Mutex
+	applied map[string]string
 }
 
 // New creates a client with a 10 s timeout.
 func New(baseURL string) *Client {
-	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), HTTP: &http.Client{Timeout: 10 * time.Second}}
+	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), HTTP: &http.Client{Timeout: 10 * time.Second}, applied: map[string]string{}}
+}
+
+// withoutUserInfo removes "user:pass@" from a URL string without parsing it
+// (redacted userinfo contains characters url.Parse rejects).
+func withoutUserInfo(src string) string {
+	scheme, rest, ok := strings.Cut(src, "://")
+	if !ok {
+		return src
+	}
+	authEnd := strings.IndexAny(rest, "/?#")
+	if authEnd < 0 {
+		authEnd = len(rest)
+	}
+	if at := strings.LastIndexByte(rest[:authEnd], '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	return scheme + "://" + rest
+}
+
+func (c *Client) unchanged(name, have, want string) bool {
+	if have == want {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Contains(have, "<redacted>") && c.applied[name] == want && withoutUserInfo(have) == withoutUserInfo(want)
+}
+
+func (c *Client) remember(name, src string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.applied == nil {
+		c.applied = map[string]string{}
+	}
+	if src == "" {
+		delete(c.applied, name)
+	} else {
+		c.applied[name] = src
+	}
 }
 
 // PathConf is the subset of a MediaMTX path configuration this package sets.
@@ -103,12 +149,14 @@ func (c *Client) Sync(ctx context.Context, want map[string]string) (Result, erro
 			keep(err)
 			if err == nil {
 				res.Added = append(res.Added, name)
+				c.remember(name, src)
 			}
-		case cur != src:
+		case !c.unchanged(name, cur, src):
 			err := c.do(ctx, http.MethodPatch, "/v3/config/paths/patch/"+name, confFor(src), nil)
 			keep(err)
 			if err == nil {
 				res.Patched = append(res.Patched, name)
+				c.remember(name, src)
 			}
 		}
 	}
@@ -125,6 +173,7 @@ func (c *Client) Sync(ctx context.Context, want map[string]string) (Result, erro
 		keep(err)
 		if err == nil {
 			res.Deleted = append(res.Deleted, name)
+			c.remember(name, "")
 		}
 	}
 	return res, firstErr

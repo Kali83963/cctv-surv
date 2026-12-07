@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"campusvision/internal/relay"
+	"campusvision/internal/secrets"
 	"campusvision/internal/store"
 )
 
@@ -14,11 +16,12 @@ import (
 type relaySyncer struct {
 	st      *store.Store
 	client  *relay.Client
+	box     *secrets.Box // nil: no credentials can be injected
 	trigger chan struct{}
 }
 
-func newRelaySyncer(st *store.Store, apiURL string) *relaySyncer {
-	return &relaySyncer{st: st, client: relay.New(apiURL), trigger: make(chan struct{}, 1)}
+func newRelaySyncer(st *store.Store, apiURL string, box *secrets.Box) *relaySyncer {
+	return &relaySyncer{st: st, client: relay.New(apiURL), box: box, trigger: make(chan struct{}, 1)}
 }
 
 // kick requests a sync without blocking. Safe on a nil syncer (relay disabled).
@@ -60,9 +63,27 @@ func (r *relaySyncer) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	sealed, err := r.st.CameraSecrets(ctx)
+	if err != nil {
+		return err
+	}
 	want := make(map[string]string, len(cams))
 	for _, c := range cams {
-		want[c.ID] = c.StreamURL // SPEC-008 injects stored credentials here
+		want[c.ID] = c.StreamURL
+		sec, ok := sealed[c.ID]
+		if !ok {
+			continue
+		}
+		// Credentials are decrypted only here, in memory, to build the relay's source URL. REQ-008-5
+		cred, err := r.box.Open(c.ID, sec.Ciphertext, sec.Nonce)
+		if err != nil {
+			slog.Warn("camera credentials unusable; relaying without them", "camera", c.ID, "err", err)
+			continue
+		}
+		if u, err := url.Parse(c.StreamURL); err == nil {
+			u.User = url.UserPassword(cred.Username, cred.Password)
+			want[c.ID] = u.String()
+		}
 	}
 	res, err := r.client.Sync(ctx, want)
 	if res.Changed() {

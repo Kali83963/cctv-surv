@@ -63,9 +63,66 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Context:** By default, MediaMTX allows the control API from localhost only. The api-gateway reaches it from another container.
 - **Decision:** In `deploy/mediamtx/mediamtx.yml` (dev), `authInternalUsers` grants `any` user publish/read/playback/api. Ports 8554 and 9997 are published only for local debugging.
 - **Consequences:** Anyone on the dev host network can reconfigure the relay and read the streams. The M2 hardening task: a dedicated API user/password from a secret, read-only users per consumer, and no host port for :9997.
+- **Update 2026-12-07 (SPEC-008):**
+  - Read access is now per path: `any` may read `testcam` and `~^cam/`. The synthetic `securecam` needs the dev-only user `camuser`.
+  - MediaMTX v1.22 redacts source credentials in `/v3/config/paths` responses (`rtsp://<redacted>:<redacted>@…`), so the API does not leak camera passwords. Relay sync compensates for the redaction (it remembers the source it last applied).
 
 ## ADR-011: Camera credentials encrypted at rest with AES-256-GCM (env key)
 - **Date:** 2026-12-07 · **Status:** Accepted (SPEC-008), interim until Vault/KMS (M2)
 - **Context:** The relay needs camera usernames and passwords. Plaintext in `cameras.stream_url` would leak through API responses, logs and backups.
 - **Decision:** A `camera_secrets` table holds AES-256-GCM ciphertext. The key comes from `CV_SECRET_KEY` (base64, 32 bytes), and the camera ID is bound as additional authenticated data. Without a key, credentials are refused rather than stored in plaintext. `stream_url` must not contain user info.
 - **Consequences:** Rotating the key needs a re-encryption tool (M2). A DB dump alone does not reveal credentials. The decrypted URL exists in memory and in the MediaMTX runtime config (ADR-010 scope).
+
+## ADR-012: Person detector is DEIM D-FINE-S (Apache-2.0, COCO weights), with D-FINE-N as the light fallback
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D1 in SPEC-010; the user accepted the recommendation and asked for a lightweight model)
+- **Context:**
+  - The product is closed-source. Ultralytics YOLOv8/11 is AGPL-3.0.
+  - CCTV person detection needs good small-object and crowd recall at 720p sub-stream resolution, at about 5 fps on many cameras per GPU.
+  - Candidates checked on 2026-12-07 (READMEs of the official repos):
+
+    | Model | Licence | Params | COCO AP | T4 latency (TRT FP16) |
+    |---|---|---|---|---|
+    | DEIM D-FINE-S | Apache-2.0 | 10M | 49.0 | 3.49 ms |
+    | D-FINE-N | Apache-2.0 | 4M | 42.8 | 2.12 ms |
+    | DEIMv2-S | custom "DEIMv2 License" (commercial terms on request); backbone distilled from DINOv3 | 9.7M | 50.9 | 5.78 ms |
+    | YOLOX-s | Apache-2.0 | 9M | 40.5 | n/a |
+    | RT-DETR-R18 | Apache-2.0 | 20M | 46.5 | n/a |
+- **Decision:**
+  - Use **DEIM D-FINE-S** with **COCO-only** pretrained weights, keeping class 0 (person).
+  - **D-FINE-N** is the fallback for CPU (dev functional tests) and for Jetson-class edge nodes.
+  - Export with the repos' `tools/deployment/export_onnx.py`, then build TensorRT FP16 engines with `trtexec` and serve them from Triton.
+  - The model is a DETR, so its output is NMS-free (top-k queries). Go post-processing is a score threshold plus class filter, with no NMS.
+- **Rejected:**
+  - Ultralytics YOLO: AGPL.
+  - DEIMv2: not Apache. Its weights inherit DINOv3 terms.
+  - Objects365-pretrained checkpoints (`*_obj365`, `*_obj2coco`): the D-FINE README warns they carry Objects365 dataset terms.
+  - Off-the-shelf CrowdHuman/MOT-trained person weights: those datasets are licensed for non-commercial use.
+- **Consequences:**
+  - The 300-query DETR decoder caps detections per frame at 300, far above one camera's crowd.
+  - Accuracy on overhead CCTV angles must be measured on campus footage (SPEC-011). Fine-tuning uses our own labelled footage (plan §7.4), never non-commercial datasets.
+  - Before production, read the repos' LICENSE files and record the exact checkpoint hashes here.
+
+## ADR-013: Pilot inference hardware is an NVIDIA L4 server; Jetson Orin for remote buildings later
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D2 in SPEC-010)
+- **Context:**
+  - Cameras connect directly with no NVR, so streams converge on the campus network anyway.
+  - Plan §15 estimates 40–80 streams at 5 fps per L4, against 8–40 per Jetson Orin.
+- **Decision:**
+  - The pilot uses one rack server with an **NVIDIA L4** (24 GB, 72 W, NVDEC/NVENC, FP8/INT8) running Triton and the vision-workers.
+  - Jetson Orin NX/AGX is reserved for buildings whose uplink cannot carry their streams, using D-FINE-N.
+  - Dev and CI have no GPU. Triton runs the ONNX model on its CPU backend for functional tests only, and no performance is measured there.
+- **Consequences:** SPEC-011 benchmarks on an L4. The worker must also run with CPU decode and CPU Triton so the whole pipeline is testable without a GPU.
+
+## ADR-014: Video decode with go-astiav (FFmpeg 7, cgo) in `internal/decode`
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D3 in SPEC-010). This supersedes plan §3's GStreamer-first suggestion.
+- **Context:**
+  - SPEC-009 already delivers depacketised H.264/H.265 access units from gortsplib. The decoder only has to decode, not demux or network.
+  - GStreamer (`go-gst`) brings a large plugin runtime and pipeline strings.
+  - FFmpeg is a single dependency with NVDEC through `hwaccel cuda`.
+- **Decision:**
+  - Use `github.com/asticode/go-astiav` against FFmpeg 7. cgo is confined to `internal/decode` (CLAUDE.md conventions).
+  - Frame skipping happens before decode where the GOP allows. Otherwise frames are decoded and dropped after decode.
+  - Builds use a separate cgo image (Debian + FFmpeg dev libraries). The existing static distroless images stay for the services that do not decode.
+- **Consequences:**
+  - vision-worker gets its own Dockerfile stage with FFmpeg shared libraries, so the image is larger.
+  - DeepStream remains the scale-out option (plan §3 note) behind the same `Detector` interface.

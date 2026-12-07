@@ -18,6 +18,7 @@ import (
 	"campusvision/internal/config"
 	"campusvision/internal/events"
 	"campusvision/internal/mapsvc"
+	"campusvision/internal/secrets"
 	"campusvision/internal/seed"
 	"campusvision/internal/store"
 )
@@ -53,9 +54,16 @@ func main() {
 		fatal("subscribe live", err)
 	}
 
-	api := &API{st: st, svc: mapsvc.New(st), hub: hub}
+	box, err := secrets.FromEnv()
+	if err != nil {
+		fatal("secret key", err)
+	}
+	if box == nil {
+		slog.Warn("CV_SECRET_KEY not set: cameras with credentials will be refused (ADR-011)")
+	}
+	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
-		api.relay = newRelaySyncer(st, relayAPI)
+		api.relay = newRelaySyncer(st, relayAPI, box)
 		go api.relay.run(ctx)
 	}
 	mux := http.NewServeMux()

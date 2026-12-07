@@ -61,6 +61,26 @@ Within 30 s, `GET /v1/cameras/cam-testcam` shows `health.status: "online"` at ab
 | `RELAY_API_URL` | api-gateway | `http://localhost:9997` | MediaMTX control API for path sync (`off` disables) |
 | `RELAY_RTSP_URL` | vision-worker | `rtsp://localhost:8554` | Where the worker reads cameras (`off` disables ingest) |
 
+### Camera credentials and ONVIF (SPEC-008)
+
+Never put credentials in `stream_url` (rejected with 400). Send them as fields instead. They are sealed with AES-256-GCM (`CV_SECRET_KEY`, ADR-011), never returned, and only decrypted to build the relay source. The dev stack has a credential-protected synthetic camera:
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-securecam", "floor_id": "library-g", "stream_url": "rtsp://mediamtx:8554/securecam",
+  "username": "camuser", "password": "campass", "max_range_m": 12,
+  "pose": {"x": 1, "y": 1, "height_m": 3.5, "yaw_deg": 45, "tilt_deg": 25, "hfov_deg": 90, "image_w": 640, "image_h": 360}}'
+```
+
+Probe a real camera for its model, profiles and stream URIs (the password is used once and not stored):
+
+```bash
+curl -X POST localhost:8080/v1/onvif/probe -H 'Content-Type: application/json' \
+  -d '{"address": "192.168.1.64", "username": "admin", "password": "..."}'
+```
+
+The response names a `main_profile` and an `analytics_profile`. Register the analytics profile's `stream_uri`, rewritten to an address the relay can reach. `POST /v1/onvif/discover {"timeout_ms": 3000}` needs layer-2 access to the camera network, so it finds nothing inside Docker Desktop. For real deployments, set your own key: `CV_SECRET_KEY=$(openssl rand -base64 32)`.
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
@@ -86,6 +106,8 @@ docker run --rm --network campusvision_default natsio/nats-box nats -s nats://na
 | GET | `/v1/sites` | REQ-003-2 |
 | GET | `/v1/floors/{id}` (cameras include `health`, REQ-009-5) | REQ-003-3 |
 | GET | `/v1/cameras/{id}` | REQ-009-5 |
+| POST | `/v1/onvif/probe` `{address, username, password}` | REQ-008-3/4 |
+| POST | `/v1/onvif/discover` `{timeout_ms}` | REQ-008-1 |
 | GET | `/v1/floors/{id}/coverage` | REQ-003-6 |
 | POST | `/v1/cameras` | REQ-003-4 |
 | POST | `/v1/cameras/{id}/calibration` | REQ-003-5 |

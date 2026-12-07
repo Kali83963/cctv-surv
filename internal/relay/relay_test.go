@@ -12,9 +12,10 @@ import (
 
 // fakeMediaMTX implements the /v3/config/paths endpoints over an in-memory map.
 type fakeMediaMTX struct {
-	mu    sync.Mutex
-	paths map[string]PathConf
-	calls []string
+	mu     sync.Mutex
+	paths  map[string]PathConf
+	calls  []string
+	redact bool // list sources the way MediaMTX does: credentials replaced by <redacted>
 }
 
 func (f *fakeMediaMTX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +29,13 @@ func (f *fakeMediaMTX) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var items []PathConf
 		for n, c := range f.paths {
 			c.Name = n
+			if f.redact {
+				if scheme, rest, ok := strings.Cut(c.Source, "://"); ok {
+					if at := strings.IndexByte(rest, '@'); at >= 0 {
+						c.Source = scheme + "://<redacted>:<redacted>@" + rest[at+1:]
+					}
+				}
+			}
 			items = append(items, c)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"pageCount": 1, "itemCount": len(items), "items": items})
@@ -121,5 +129,32 @@ func TestSyncErrorDoesNotLeakSource(t *testing.T) {
 	_, err := New(srv.URL).Sync(context.Background(), map[string]string{"a": "rtsp://user:secret@10.0.0.1/s"})
 	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "cam/a") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// REQ-009-2, REQ-008-5: MediaMTX redacts credentials when listing; sync must still be idempotent,
+// a password change must still be applied, and a fresh client (gateway restart) re-applies once.
+func TestSyncWithRedactedCredentials(t *testing.T) {
+	fake := &fakeMediaMTX{paths: map[string]PathConf{}, redact: true}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	c := New(srv.URL)
+	want := map[string]string{"sec": "rtsp://user:pw1@10.0.0.7/s"}
+	if res, err := c.Sync(context.Background(), want); err != nil || len(res.Added) != 1 {
+		t.Fatalf("add: %+v %v", res, err)
+	}
+	if res, err := c.Sync(context.Background(), want); err != nil || res.Changed() {
+		t.Fatalf("redacted source caused a change: %+v %v", res, err)
+	}
+	want["sec"] = "rtsp://user:pw2@10.0.0.7/s"
+	if res, _ := c.Sync(context.Background(), want); len(res.Patched) != 1 || fake.paths["cam/sec"].Source != want["sec"] {
+		t.Fatalf("password change not applied: %+v", res)
+	}
+	fresh := New(srv.URL)
+	if res, _ := fresh.Sync(context.Background(), want); len(res.Patched) != 1 {
+		t.Fatalf("restarted client should re-apply once: %+v", res)
+	}
+	if res, _ := fresh.Sync(context.Background(), want); res.Changed() {
+		t.Fatalf("then be stable: %+v", res)
 	}
 }

@@ -97,6 +97,7 @@ type Camera struct {
 	CalibrationErrorM *float64        `json:"calibration_error_m"`
 	Simulated         bool            `json:"simulated"`
 	Health            *CameraHealth   `json:"health,omitempty"` // REQ-009-5; nil until a worker reports
+	HasCredentials    bool            `json:"has_credentials"`  // REQ-008-5: credentials themselves are never returned
 }
 
 // FOVPolygons parses the stored (clipped) FOV.
@@ -335,7 +336,8 @@ const cameraSelect = `SELECT c.id, c.site_id, c.floor_id, c.name, c.vendor, c.mo
 	c.calibration_error_m, c.simulated,
 	h.camera_id IS NOT NULL, COALESCE(h.status,''), COALESCE(h.fps,0), COALESCE(h.bitrate_kbps,0), COALESCE(h.codec,''),
 	COALESCE(h.width,0), COALESCE(h.height,0), h.last_frame_at, COALESCE(h.reconnects,0), COALESCE(h.last_error,''),
-	COALESCE(h.updated_at, now()), COALESCE(h.updated_at < now() - interval '15 seconds', false)
+	COALESCE(h.updated_at, now()), COALESCE(h.updated_at < now() - interval '15 seconds', false),
+	EXISTS (SELECT 1 FROM camera_secrets s WHERE s.camera_id = c.id)
 	FROM cameras c LEFT JOIN camera_health h ON h.camera_id = c.id`
 
 func scanCamera(row pgx.Row) (Camera, error) {
@@ -350,7 +352,7 @@ func scanCamera(row pgx.Row) (Camera, error) {
 	err := row.Scan(&c.ID, &c.SiteID, &c.FloorID, &c.Name, &c.Vendor, &c.Model, &c.StreamURL, &c.Status, &fps,
 		&c.Position.X, &c.Position.Y, &pose, &h, &c.ImageW, &c.ImageH, &c.MaxRangeM, &fov, &c.CalibrationErrorM, &c.Simulated,
 		&hasHealth, &hl.Status, &hfps, &hkbps, &hl.Codec, &hl.Width, &hl.Height, &hl.LastFrameAt, &hl.Reconnects,
-		&hl.LastError, &hl.UpdatedAt, &stale)
+		&hl.LastError, &hl.UpdatedAt, &stale, &c.HasCredentials)
 	if err != nil {
 		return c, err
 	}

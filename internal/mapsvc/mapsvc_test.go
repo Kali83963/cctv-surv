@@ -1,7 +1,9 @@
 package mapsvc
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"campusvision/internal/geo"
@@ -49,5 +51,40 @@ func TestCameraInputResolve(t *testing.T) {
 		if _, err := bad.Resolve(); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("want ErrInvalid for %+v, got %v", bad, err)
 		}
+	}
+}
+
+// REQ-008-5: credentials in stream_url are rejected without echoing them; only rtsp(s) is accepted.
+func TestStreamURLWithUserInfoRejected(t *testing.T) {
+	p := pose
+	in := CameraInput{ID: "cam-1", FloorID: "f", Pose: &p, StreamURL: "rtsp://admin:hunter2@10.0.0.5/stream1"}
+	_, err := in.Resolve()
+	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("got %v", err)
+	}
+	for _, bad := range []string{"http://10.0.0.5/x", "rtsp:///nohost", "not a url"} {
+		in.StreamURL = bad
+		if _, err := in.Resolve(); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+	in.StreamURL = "rtsp://10.0.0.5:554/Streaming/Channels/102"
+	if _, err := in.Resolve(); err != nil {
+		t.Fatal(err)
+	}
+	in.Password = "x"
+	if _, err := in.Resolve(); !errors.Is(err, ErrInvalid) {
+		t.Fatal("password without username accepted")
+	}
+}
+
+// REQ-008-5: with no key configured, credentials are refused before anything is stored.
+func TestCredentialsWithoutKeyRejected(t *testing.T) {
+	p := pose
+	svc := New(nil) // no store: must fail before touching it
+	_, err := svc.UpsertCamera(context.Background(), CameraInput{ID: "cam-1", FloorID: "f", Pose: &p,
+		StreamURL: "rtsp://10.0.0.5/s", Username: "admin", Password: "pw"})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "CV_SECRET_KEY") {
+		t.Fatalf("got %v", err)
 	}
 }

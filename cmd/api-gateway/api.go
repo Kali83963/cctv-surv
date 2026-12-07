@@ -36,6 +36,8 @@ func (a *API) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/cameras", a.upsertCamera)
 	mux.HandleFunc("POST /v1/cameras/{id}/calibration", a.calibrate)
 	mux.HandleFunc("GET /v1/jobs", a.listJobs)
+	mux.HandleFunc("POST /v1/onvif/probe", a.onvifProbe)
+	mux.HandleFunc("POST /v1/onvif/discover", a.onvifDiscover)
 }
 
 // REQ-003-2
