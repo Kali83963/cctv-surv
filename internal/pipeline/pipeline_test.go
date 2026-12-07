@@ -1,0 +1,145 @@
+package pipeline
+
+import (
+	"math"
+	"sort"
+	"testing"
+	"time"
+
+	"campusvision/internal/geo"
+	"campusvision/internal/seed"
+	"campusvision/internal/sim"
+)
+
+// demoSpec builds the demo floor from the same seed file the system loads (REQ-001-6).
+func demoSpec(t *testing.T) FloorSpec {
+	t.Helper()
+	f, err := seed.Load("../../deploy/seed/demo-campus.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := f.Buildings[0].Floors[0]
+	spec := FloorSpec{SiteID: f.Site.ID, FloorID: fl.ID, Grid: fl.Grid()}
+	for _, z := range fl.Zones {
+		spec.Zones = append(spec.Zones, ZoneSpec{ID: z.ID, Name: z.Name, Kind: z.Kind, Capacity: z.Capacity, Poly: z.Poly()})
+	}
+	for _, c := range fl.Cameras {
+		pose := c.Pose
+		spec.Cameras = append(spec.Cameras, CameraSpec{
+			ID: c.ID, H: pose.ImageToGround(), Pos: pose.Position(), MaxRange: c.MaxRangeM,
+			ImageW: pose.ImageW, ImageH: pose.ImageH, Pose: &pose, Simulated: c.Simulated,
+		})
+	}
+	return spec
+}
+
+var noon = time.Date(2026, 12, 7, 12, 30, 0, 0, time.UTC)
+
+// REQ-004-4: projected foot points land near the true (simulated) positions.
+func TestProjectionMatchesTruth(t *testing.T) {
+	f, err := NewSimFloor(demoSpec(t), 42, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errs []float64
+	for i := 0; i < 50; i++ {
+		ts := noon.Add(time.Duration(i) * 200 * time.Millisecond)
+		batches, err := f.Tick(ts, 0.2, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		agents := f.World.Agents()
+		for _, b := range batches {
+			for _, d := range b.Detections {
+				best := math.Inf(1)
+				for _, a := range agents {
+					best = math.Min(best, geo.Dist(a.Pos, geo.Point{X: d.World[0], Y: d.World[1]}))
+				}
+				errs = append(errs, best)
+			}
+		}
+	}
+	if len(errs) < 100 {
+		t.Fatalf("too few detections: %d", len(errs))
+	}
+	sort.Float64s(errs)
+	if med := errs[len(errs)/2]; med > 0.3 {
+		t.Fatalf("median projection error %.2f m > 0.3 m", med)
+	}
+}
+
+// REQ-004-7: accuracy gate. Per-frame count of owned confirmed tracks vs people in coverage.
+func TestCountAccuracyGate(t *testing.T) {
+	f, err := NewSimFloor(demoSpec(t), 7, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Cameras) != 6 {
+		t.Fatalf("want 6 simulated cameras, got %d (skipped %v)", len(f.Cameras), f.Skipped)
+	}
+	const fps = 5
+	var absErr, truthSum float64
+	frames := 0
+	for i := 0; i < (10+120)*fps; i++ {
+		ts := noon.Add(time.Duration(i) * time.Second / fps)
+		batches, err := f.Tick(ts, 1.0/fps, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 10*fps {
+			continue // warm-up
+		}
+		est := 0
+		for _, b := range batches {
+			for _, d := range b.Detections {
+				if d.Owned {
+					est++
+				}
+			}
+		}
+		truth := f.TruthInCoverage()
+		absErr += math.Abs(float64(est - truth))
+		truthSum += float64(truth)
+		frames++
+	}
+	mean := truthSum / float64(frames)
+	rel := absErr / float64(frames) / mean
+	t.Logf("mean people in coverage %.1f, count MAE %.2f (%.1f%%)", mean, absErr/float64(frames), rel*100)
+	if mean < 10 {
+		t.Fatalf("scenario too empty to be meaningful: %.1f", mean)
+	}
+	if rel > 0.15 {
+		t.Fatalf("count MAE %.1f%% exceeds 15%% gate", rel*100)
+	}
+}
+
+// REQ-004-8: published values carry physical precision only.
+func TestEventPrecision(t *testing.T) {
+	f, err := NewSimFloor(demoSpec(t), 3, 1, sim.DefaultNoise())
+	if err != nil {
+		t.Fatal(err)
+	}
+	isMult := func(v, step float64) bool { return math.Abs(v/step-math.Round(v/step)) < 1e-6 }
+	n := 0
+	for i := 0; i < 20; i++ {
+		batches, _ := f.Tick(noon.Add(time.Duration(i)*200*time.Millisecond), 0.2, "")
+		for _, b := range batches {
+			for _, d := range b.Detections {
+				n++
+				for _, v := range append(d.BBox[:], d.Foot[:]...) {
+					if !isMult(v, 0.1) {
+						t.Fatalf("pixel value %v not rounded to 0.1", v)
+					}
+				}
+				for _, v := range append(d.World[:], d.Vel[:]...) {
+					if !isMult(v, 0.001) {
+						t.Fatalf("metric value %v not rounded to 1 mm", v)
+					}
+				}
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no detections")
+	}
+}

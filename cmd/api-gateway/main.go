@@ -1,0 +1,130 @@
+// Command api-gateway serves the REST/SSE API and the prototype UI (SPEC-003, SPEC-005, SPEC-006).
+// In M0 it also hosts the map, camera and heatmap services (ADR-003).
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"campusvision/internal/bus"
+	"campusvision/internal/config"
+	"campusvision/internal/events"
+	"campusvision/internal/mapsvc"
+	"campusvision/internal/seed"
+	"campusvision/internal/store"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg := config.Load()
+	webDir := config.Env("WEB_DIR", "web")
+	seedFile := config.Env("SEED_FILE", "")
+
+	st, err := openStore(ctx, cfg.DatabaseURL)
+	if err != nil {
+		fatal("postgres", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		fatal("migrate", err)
+	}
+	if seedFile != "" {
+		seedIfEmpty(ctx, st, seedFile)
+	}
+
+	hub := newHub()
+	nc, _, err := bus.Connect(cfg.NATSURL, "api-gateway")
+	if err != nil {
+		fatal("nats", err)
+	}
+	defer nc.Drain()
+	if _, err := nc.Subscribe(events.LiveWildcard, func(m *nats.Msg) {
+		hub.broadcast(m.Subject[len("live."):], m.Data)
+	}); err != nil {
+		fatal("subscribe live", err)
+	}
+
+	api := &API{st: st, svc: mapsvc.New(st), hub: hub}
+	mux := http.NewServeMux()
+	api.routes(mux)
+	mux.Handle("GET /", http.FileServer(http.Dir(webDir)))
+
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           logRequests(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		// No WriteTimeout: SSE streams are long-lived.
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	slog.Info("api-gateway listening", "addr", cfg.HTTPAddr, "web", webDir)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fatal("http", err)
+	}
+}
+
+// openStore retries while Postgres is starting.
+func openStore(ctx context.Context, dsn string) (*store.Store, error) {
+	var lastErr error
+	for i := 0; i < 30; i++ {
+		st, err := store.Open(ctx, dsn)
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		slog.Info("waiting for postgres", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return nil, lastErr
+}
+
+func seedIfEmpty(ctx context.Context, st *store.Store, path string) {
+	// Seed when no floor exists yet (a site row alone may be left by an interrupted seed;
+	// Apply is idempotent so re-running is safe).
+	floors, err := st.ListFloorIDs(ctx)
+	if err != nil || len(floors) > 0 {
+		return
+	}
+	f, err := seed.Load(path)
+	if err != nil {
+		slog.Error("seed load", "err", err)
+		return
+	}
+	if err := seed.Apply(ctx, st, f); err != nil {
+		slog.Error("seed apply", "err", err)
+		return
+	}
+	slog.Info("database seeded", "file", path)
+}
+
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		if r.URL.Path != "/healthz" {
+			slog.Debug("http", "method", r.Method, "path", r.URL.Path, "dur", time.Since(start))
+		}
+	})
+}
+
+func fatal(msg string, err error) {
+	slog.Error(msg, "err", err)
+	os.Exit(1)
+}

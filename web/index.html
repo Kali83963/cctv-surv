@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Campus Vision: Occupancy and Coverage</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <h1>Campus Vision</h1>
+    <label>Floor <select id="floor"></select></label>
+    <div class="seg" role="tablist" aria-label="Mode">
+      <button id="mode-live" class="on" role="tab" aria-selected="true">Live</button>
+      <button id="mode-hist" role="tab" aria-selected="false">History</button>
+    </div>
+    <fieldset class="layers">
+      <legend class="sr">Layers</legend>
+      <label><input type="checkbox" id="l-heat" checked> Heatmap</label>
+      <label><input type="checkbox" id="l-fov" checked> Camera views</label>
+      <label><input type="checkbox" id="l-blind" checked> Blind spots</label>
+      <label><input type="checkbox" id="l-zones" checked> Zones</label>
+    </fieldset>
+    <span id="status" class="muted"></span>
+  </header>
+
+  <section id="hist-controls" class="bar sub" hidden>
+    <div class="seg" id="presets">
+      <button data-min="15">15 min</button>
+      <button data-min="60" class="on">1 h</button>
+      <button data-min="1440">24 h</button>
+      <button data-min="10080">7 d</button>
+    </div>
+    <label>From <input type="datetime-local" id="from"></label>
+    <label>To <input type="datetime-local" id="to"></label>
+    <label>Metric
+      <select id="metric">
+        <option value="occupancy">Occupancy (mean people)</option>
+        <option value="dwell">Dwell (person-seconds)</option>
+      </select>
+    </label>
+    <label>Source <select id="job"><option value="">Live data</option></select></label>
+    <button id="load" class="primary">Load</button>
+  </section>
+
+  <main>
+    <div class="mapwrap">
+      <canvas id="map" aria-label="Floor plan with occupancy heatmap"></canvas>
+      <div id="tip" class="tip" hidden></div>
+      <div class="legend" id="legend">
+        <span id="legend-title">People per cell</span>
+        <div class="rampbox">
+          <div class="ramp"></div>
+          <div class="ticks"><span>0</span><span id="legend-mid"></span><span id="legend-max"></span></div>
+        </div>
+        <span class="key"><i class="sw fov"></i>Camera view</span>
+        <span class="key"><i class="sw blind"></i>Blind spot</span>
+      </div>
+    </div>
+
+    <aside>
+      <section class="card">
+        <h2 id="total-title">People on floor now</h2>
+        <div class="hero" id="total">–</div>
+        <div class="muted" id="total-sub"></div>
+      </section>
+
+      <section class="card">
+        <h2>Zones</h2>
+        <ul id="zones" class="zones"></ul>
+      </section>
+
+      <section class="card" id="chart-card" hidden>
+        <h2>Average people on floor</h2>
+        <div id="chart" class="chart"></div>
+        <details><summary>View as table</summary><div id="chart-table" class="tablewrap"></div></details>
+      </section>
+
+      <section class="card">
+        <h2>Coverage</h2>
+        <div class="kv"><span>Walkable area covered</span><b id="cov-pct">–</b></div>
+        <div class="kv"><span>Overlap between cameras</span><b id="cov-overlap">–</b></div>
+        <ul id="cov-zones" class="covzones"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Cameras</h2>
+        <ul id="cams" class="cams"></ul>
+      </section>
+    </aside>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

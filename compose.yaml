@@ -1,0 +1,51 @@
+# Local development stack for Campus Vision.
+#   Infrastructure only:   docker compose up -d
+#   Infrastructure + apps: docker compose --profile app up -d --build
+name: campusvision
+
+services:
+  postgres:
+    # PostgreSQL 17 + TimescaleDB + PostGIS in one image.
+    image: timescale/timescaledb-ha:pg17
+    environment:
+      POSTGRES_PASSWORD: cv
+      POSTGRES_DB: campusvision
+    ports: ["5433:5432"]
+    volumes: [pgdata:/home/postgres/pgdata]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d campusvision"]
+      interval: 5s
+      retries: 20
+
+  nats:
+    image: nats:2.11-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["4222:4222", "8222:8222"]
+    volumes: [natsdata:/data]
+
+  # ---- application services (profile "app") ----
+  api-gateway:
+    profiles: [app]
+    build: { context: ., args: { SERVICE: api-gateway } }
+    environment: &appenv
+      DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
+      SEED_FILE: /deploy/seed/demo-campus.json
+      NATS_URL: nats://nats:4222
+    ports: ["8080:8080"]
+    depends_on: { postgres: { condition: service_healthy }, nats: { condition: service_started } }
+
+  analytics-aggregator:
+    profiles: [app]
+    build: { context: ., args: { SERVICE: analytics-aggregator } }
+    environment: *appenv
+    depends_on: [api-gateway]
+
+  vision-worker:
+    profiles: [app]
+    build: { context: ., args: { SERVICE: vision-worker } }
+    environment: *appenv
+    depends_on: [analytics-aggregator]
+
+volumes:
+  pgdata: {}
+  natsdata: {}

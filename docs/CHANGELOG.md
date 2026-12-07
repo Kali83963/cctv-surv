@@ -1,0 +1,41 @@
+# Changelog
+
+Every change is recorded here, citing its spec and requirement IDs (see [CLAUDE.md](../CLAUDE.md)).
+Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
+
+## [Unreleased]
+
+### 2026-12-07: M0 verified (build, tests, end-to-end integration)
+
+Verified in Docker (the Go toolchain is blocked on the Windows host): `gofmt` clean, `go vet` clean, **30/30 tests pass with `-race`**. The counting-accuracy gate measures **7.8% MAE** against simulated ground truth (gate 15%, REQ-004-7). Full stack via `docker compose --profile app up --build`:
+- **Seed and coverage:** 5 zones, 6 cameras, 76.2% walkable coverage, 227 m² overlap. Re-running the seed is idempotent (REQ-001-4/6, REQ-003-6).
+- **Live:** 5 fps worker → aggregator → SSE at 1 Hz. Stored per-second totals (78–83) match people in coverage (77–82). Zero late drops (REQ-005-1/2/5).
+- **Replay:** 8 h of footage in 3 min 5 s (156× real time). Job `done`, 1 s tier (2 h range: 7,200 frames) and 1 m tier (8 h range: 28,800 frames) both serve it. The daily profile shows (cafeteria peak 12–13h, study rooms 14h) (REQ-004-6, REQ-005-4/6/7/8).
+- **APIs:** calibration with a 30 cm bad click gives RMS 0.118 m and the per-point error flags it. Fewer than 4 points → 400. Camera create adds coverage (76.2 → 77.3%). Bad metric → 400, unknown floor → 404 (REQ-003-4/5).
+- **UI:** live and history modes, layers, tooltip, chart and table checked in Chrome, with no console errors (REQ-006-1…6).
+
+#### Fixed
+- **SPEC-005 r2, REQ-005-1:** a track counts in a second only if its *latest* observation is owned. Before, a person whose projection jittered across an ownership border was counted by both cameras, inflating totals about 12%. Test `TestLastObservationDecidesOwnership`.
+- **SPEC-001 r2, REQ-001-7 / ADR-008:** the `DETECTIONS` stream uses interest retention (4 GiB / 24 h caps). Limits retention grew it to 6.9 GB during an 8 h replay and stalled publishing ("publish acks timed out").
+- **SPEC-004 r2, REQ-004-8:** event values are rounded to physical precision (0.1 px, 1 mm, 0.001). Messages had been about 3× larger. Test `TestEventPrecision`. The publish-ack timeout went from 10 s to 60 s.
+- `UpsertFloor`: added explicit parameter casts (`operator is not unique: unknown + unknown`).
+- Gateway first-boot seeding now checks for floors rather than sites, so an interrupted seed is retried.
+- `UpsertCamera` clears `calibration` and `calibration_error_m`, because a new homography invalidates the old calibration (REQ-003-5).
+- UI: the history toolbar showed in Live mode (`[hidden]` overridden by `display:flex`).
+- `go vet`: unkeyed `geo.Point` literals in tests. Added the `geo.Poly(x1,y1, …)` helper.
+
+### 2026-12-07: M0 walking skeleton (code complete, **verification pending**)
+
+> The code is written but **not yet compiled or tested**. Windows Smart App Control on the dev machine blocks the Go toolchain's unsigned `compile.exe`, and Docker Desktop was not running. Done so far: `go mod tidy` and `go list ./...` succeed (all imports resolve), library APIs checked against nats.go v1.56.0 and pgx v5.13.0 source, and `node --check web/app.js` passes. Next step: run `go vet ./... && go test ./...` and the manual checks in each spec.
+
+#### Added
+- **Docs and process:** `CLAUDE.md` (spec-driven workflow), `docs/ROADMAP.md`, `docs/DECISIONS.md` (ADR-001…007), spec template, SPEC-001…006.
+- **SPEC-001:** Go module `campusvision`. `compose.yaml` (TimescaleDB-HA pg17 with PostGIS on :5433, NATS JetStream on :4222, `app` profile for services). Multi-service `Dockerfile`. Embedded `--;;`-split migration runner (REQ-001-4, ADR-007). Env config (REQ-001-5). `tools/seed` with `deploy/seed/demo-campus.json` (REQ-001-6). `DETECTIONS` stream bootstrap (REQ-001-7).
+- **SPEC-002:** `internal/geo`. Homography project/inverse/mul (REQ-002-1). Normalised-DLT `FitHomography` + reprojection errors (REQ-002-2/3). `CameraPose` pinhole model (REQ-002-4). `FieldOfView` footprint (REQ-002-5). Analytics `Grid` (REQ-002-6). Polygon ops, WKT, GeoJSON (REQ-002-7).
+- **SPEC-003:** schema for sites/buildings/floors/zones/cameras. `internal/mapsvc` camera upsert with PostGIS FOV clipping (REQ-003-4), calibration from point pairs (REQ-003-5). Coverage, blind spots and overlap via PostGIS (REQ-003-6). Endpoints REQ-003-2/3.
+- **SPEC-004:** `pipeline.Detector` interface (REQ-004-1). `internal/sim` people and camera simulator (REQ-004-2). `internal/track` ByteTrack-style tracker (REQ-004-3). Foot-point projection and velocity (REQ-004-4). `internal/fusion` ownership mask (REQ-004-5, ADR-006). `cmd/vision-worker` live and replay modes with `analysis_jobs` and the `job_end` control message (REQ-004-6). Accuracy-gate test (REQ-004-7).
+- **SPEC-005:** `internal/aggregate` event-time 1 s windows with watermark and lateness (REQ-005-1/2). `cmd/analytics-aggregator` with batched COPY writes (REQ-005-3), 1 m continuous aggregates and post-job refresh (REQ-005-4), live frames over NATS → SSE (REQ-005-5). Heatmap, time-series and jobs APIs (REQ-005-6/7/8).
+- **SPEC-006:** `web/` prototype UI. Floor canvas with walls, zones, cameras, FOV and hatched blind spots. Live 30 s-average heatmap. Zone capacity status (icon + label). History mode with presets, metric, replay-job source, line chart with crosshair and table view.
+
+#### Changed
+- `go.mod` now requires Go 1.26 (raised by `go mod tidy` for nats.go v1.56 / pgx v5.13).

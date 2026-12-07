@@ -1,0 +1,60 @@
+{
+  "site": { "id": "main-campus", "name": "Main Campus", "timezone": "UTC" },
+  "buildings": [
+    {
+      "id": "library",
+      "name": "Central Library",
+      "floors": [
+        {
+          "id": "library-g",
+          "name": "Ground Floor",
+          "level": 0,
+          "origin_x": 0,
+          "origin_y": 0,
+          "width_m": 60,
+          "height_m": 40,
+          "cell_m": 0.5,
+          "walls": [
+            [[0, 6], [26, 6]], [[34, 6], [60, 6]], [[60, 6], [60, 40]], [[60, 40], [0, 40]], [[0, 40], [0, 6]],
+            [[26, 0], [26, 6]], [[34, 0], [34, 6]], [[26, 0], [29, 0]], [[31, 0], [34, 0]],
+            [[0, 12], [12, 12]], [[16, 12], [30, 12]], [[30, 12], [40, 12]], [[46, 12], [60, 12]],
+            [[30, 12], [30, 20]], [[30, 24], [30, 40]],
+            [[30, 28], [40, 28]], [[44, 28], [60, 28]]
+          ],
+          "zones": [
+            { "id": "lib-entrance", "name": "Main Entrance", "kind": "entrance", "capacity": 30,
+              "polygon": [[26, 0], [34, 0], [34, 6], [26, 6]] },
+            { "id": "lib-corridor", "name": "Central Corridor", "kind": "corridor", "capacity": 80,
+              "polygon": [[0, 6], [60, 6], [60, 12], [0, 12]] },
+            { "id": "lib-reading", "name": "Reading Hall", "kind": "hall", "capacity": 150,
+              "polygon": [[0, 12], [30, 12], [30, 40], [0, 40]] },
+            { "id": "lib-cafe", "name": "Cafeteria", "kind": "cafeteria", "capacity": 120,
+              "polygon": [[30, 12], [60, 12], [60, 28], [30, 28]] },
+            { "id": "lib-study", "name": "Study Rooms", "kind": "study", "capacity": 40,
+              "polygon": [[30, 28], [60, 28], [60, 40], [30, 40]] }
+          ],
+          "cameras": [
+            { "id": "cam-entrance", "name": "Entrance", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 12, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 30, "y": 1, "height_m": 3.5, "yaw_deg": 90, "tilt_deg": 35, "hfov_deg": 90, "image_w": 1280, "image_h": 720 } },
+            { "id": "cam-corridor-w", "name": "Corridor West", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 25, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 1, "y": 9, "height_m": 3, "yaw_deg": 0, "tilt_deg": 15, "hfov_deg": 60, "image_w": 1280, "image_h": 720 } },
+            { "id": "cam-hall-nw", "name": "Reading Hall NW", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 22, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 1, "y": 39, "height_m": 4, "yaw_deg": -45, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720 } },
+            { "id": "cam-hall-se", "name": "Reading Hall SE", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 22, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 29, "y": 13, "height_m": 4, "yaw_deg": 135, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720 } },
+            { "id": "cam-cafe", "name": "Cafeteria", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 25, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 59, "y": 13, "height_m": 4, "yaw_deg": 153, "tilt_deg": 22, "hfov_deg": 100, "image_w": 1280, "image_h": 720 } },
+            { "id": "cam-study", "name": "Study Rooms", "vendor": "sim", "model": "pinhole-1280x720",
+              "max_range_m": 15, "analytics_fps": 5, "simulated": true,
+              "pose": { "x": 31, "y": 39, "height_m": 3, "yaw_deg": -20, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

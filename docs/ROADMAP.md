@@ -1,0 +1,60 @@
+# Roadmap
+
+Status key: ✅ done · 🚧 in progress · ⬜ planned · ⏸ deferred
+
+The milestones refine the phases in [ARCHITECTURE_PLAN.md §16](ARCHITECTURE_PLAN.md#16-delivery-roadmap). Each task links to its spec. The record of what changed is in [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## M0: Walking skeleton (simulated cameras), phase 0 ✅
+
+Goal: one command brings up a working end-to-end system on a laptop **without GPU or physical cameras**. It runs camera models → detections → tracking → homography → map → aggregation → heatmap UI.
+
+| # | Task | Spec | Status |
+|---|---|---|---|
+| 0.1 | Go monorepo, compose stack (TimescaleDB+PostGIS, NATS JetStream), migrations, Dockerfile | [SPEC-001](specs/SPEC-001-monorepo-dev-stack.md) | ✅ |
+| 0.2 | Geometry core: homography fit/projection, camera pose model, FOV footprint, grid | [SPEC-002](specs/SPEC-002-geometry-calibration.md) | ✅ |
+| 0.3 | Map service: sites/buildings/floors/zones/cameras, calibration API, coverage and blind spots (PostGIS) | [SPEC-003](specs/SPEC-003-map-coverage.md) | ✅ |
+| 0.4 | Vision worker: detector interface, camera simulator, ByteTrack-style tracker, ownership fusion, live and replay modes | [SPEC-004](specs/SPEC-004-vision-worker.md) | ✅ |
+| 0.5 | Analytics aggregator: event-time 1 s windows, grid and zone occupancy, Timescale tiers, live frames, job completion | [SPEC-005](specs/SPEC-005-analytics-heatmaps.md) | ✅ |
+| 0.6 | Prototype web UI: floor map, FOV/coverage/blind spots, live and historical heatmaps, zone occupancy | [SPEC-006](specs/SPEC-006-prototype-ui.md) | ✅ |
+
+> **Completed 2026-12-07:** 30/30 tests green with `-race`. Accuracy gate 7.8% MAE. Full-stack live and replay verified, with UI checked in a browser. Integration testing found and fixed 3 design defects (border double counting, stream retention, message size), recorded in the CHANGELOG.
+
+**Exit criteria:** `go test ./...` green. The simulated pipeline counts within 15% MAE of ground truth (REQ-004-7). The UI shows coverage and live and historical heatmaps.
+
+## M1: Real cameras, phase 0/1 ⬜
+
+| # | Task | Spec | Status |
+|---|---|---|---|
+| 1.1 | Protobuf contracts with buf, replacing JSON events (ADR-001) | SPEC-007 | ⬜ |
+| 1.2 | ONVIF discovery and probe (WS-Discovery, profiles, stream URIs, time drift) | SPEC-008 | ⬜ |
+| 1.3 | MediaMTX relay in the compose stack, RTSP `Source` (gortsplib) with reconnect watchdog | SPEC-009 | ⬜ |
+| 1.4 | Decode (GStreamer/NVDEC, CPU fallback) + Triton detector (`Detector` impl #2) | SPEC-010 | ⬜ |
+| 1.5 | Benchmark: 10 real cameras on one GPU node, streams per GPU, count accuracy | SPEC-011 | ⬜ |
+| 1.6 | Calibration studio UI (snapshot ↔ floor plan point picking, ROI mask) | SPEC-012 | ⬜ |
+
+## M2: MVP for one pilot building, phase 1 ⬜
+
+- Recording service: MediaMTX fMP4 segments + `recorder-index` + retention (plan §6.4)
+- Wall occlusion in FOV, pixels-per-metre quality layer
+- Keycloak auth + RBAC, audit log
+- React + MapLibre + deck.gl UI (replaces the prototype UI, ADR-005)
+- Floor-plan upload and georeferencing (DXF/GeoJSON/PNG)
+- Split api-gateway into map-service / camera-registry / heatmap-service (ADR-003)
+- Helm charts, k3s edge bundle
+
+## M3: Recorded footage and history, phase 2 ⬜
+
+- `recording.Source` + batch-orchestrator (chunked jobs, priority, idempotent writes)
+- ONVIF Profile G / vendor SD-card retrieval, file upload
+- Dwell (per unique track), flow maps, period comparison, PDF/CSV reports
+
+## M4: Crowd intelligence and alerts, phase 3 ⬜
+
+- Density-map model for dense crowds, line crossing, capacity alerts, anomaly baselines
+- Spatial-temporal multi-camera merge, PTZ presets, notifications
+
+## M5: Scale and enterprise, phase 4 ⬜
+
+- Multi-site and multi-tenant, ClickHouse tier, HA, camera planning mode, BMS and booking integrations
