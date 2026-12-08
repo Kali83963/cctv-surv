@@ -13,6 +13,9 @@ rtspTransports: [tcp]
 
 rtmp: no
 hls: no
+# Recordings are never served over HTTP (SPEC-014 D7, REQ-014-9). Recording is turned on per
+# camera path by relay sync; the files go to the recordings volume (/recordings).
+playback: no
 webrtc: no
 srt: no
 moq: no
@@ -30,7 +33,6 @@ authInternalUsers:
         path: ~^cam/
       - action: read
         path: pedcam
-      - action: playback
       - action: api
   # DEV-ONLY credentials of the synthetic "securecam", which stands in for a camera that
   # requires login (SPEC-008 integration test). Register it with username/password, never in the URL.

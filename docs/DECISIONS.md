@@ -187,3 +187,20 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - The gateway becomes stateful (sessions), shared through Postgres so replicas still scale out.
   - A revoked role takes effect within one access-token lifetime, not instantly.
   - Service-to-service authentication (NATS, Postgres, MediaMTX) is not covered and needs its own spec before a multi-host deployment.
+
+## ADR-018: MediaMTX records fMP4 segments; recorder-index owns the index and retention; relay sync applies the policy
+- **Date:** 2026-12-08 · **Status:** Accepted (SPEC-014 D1–D7)
+- **Context:**
+  - The cameras are direct IP cameras with no NVR or VMS (plan §6.4), so the platform must record them itself. Only footage recorded from the first pilot day can ever be analysed.
+  - MediaMTX already pulls every real camera once (ADR-009), and it can record each path to fMP4 by stream copy.
+- **Decision:**
+  - MediaMTX records a camera's relay path to 60 s fMP4 segments (1 s parts) on a shared volume, with its own deletion off.
+  - A new `recorder-index` service treats the files as the source of truth. It scans every 10 s, reads each segment's duration from the fMP4, and keeps `recordings` in Postgres. A rescan rebuilds the index, so there are no hooks to miss.
+  - Retention belongs to the index: by age per camera (default 14 days), plus a free-space guard. Deletions are audited as `system`.
+  - The recording policy (`off`, `continuous`, `scheduled`; default `off`) is stored on the camera. The api-gateway's relay sync, which already owns each path's configuration, applies it and wakes at schedule boundaries.
+  - The recorded stream is the relayed (analytics) stream. No HTTP endpoint serves recordings yet.
+- **Consequences:**
+  - One node, one volume. Tiering to MinIO/S3 needs a later spec.
+  - Segment times are the relay's clock, not the camera's.
+  - Recorded detail is that of the analytics sub-stream (about 11 GB per camera per day at 1 Mbps). Main-stream recording needs a second stream URL per camera.
+  - Clip viewing and `recording.Source` (M3) build on this index.

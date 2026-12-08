@@ -18,6 +18,16 @@ const CAM_STATUS = {
   offline: { color: '#dc3c3d', icon: '■', shape: 'square', label: 'Offline' },
 };
 const camStatus = (c) => (c.simulated ? null : CAM_STATUS[c.health?.status] || null);
+// Recording status (SPEC-014 REQ-014-6): reserved status hues for states that need attention,
+// neutral for the rest; always icon + label.
+const REC_STATUS = {
+  recording: { color: '#0aac23', icon: '●', label: 'Recording' },
+  idle: { color: '#6b7280', icon: '○', label: 'Not recording (outside schedule)' },
+  stalled: { color: '#fbb315', icon: '▲', label: 'Recording stalled' },
+  error: { color: '#dc3c3d', icon: '■', label: 'Recording error' },
+  off: { color: '#6b7280', icon: '○', label: 'Recording off' },
+};
+const recStatus = (c) => (c.simulated || !c.recording ? null : REC_STATUS[c.recording.status] || null);
 const HEALTH_REFRESH_MS = 5000;
 const LIVE_ALPHA = 1 / 30; // 30-second exponential average for the live heatmap
 const LIVE_MAX = 1;        // live scale: 0..1 person per cell
@@ -92,7 +102,10 @@ async function refreshHealth() {
   try { fresh = await api(`/v1/floors/${f.id}`); } catch { return; }
   if (state.floor !== f) return; // floor changed while fetching
   const byId = new Map(fresh.cameras.map((c) => [c.id, c]));
-  for (const c of f.cameras) c.health = byId.get(c.id)?.health;
+  for (const c of f.cameras) {
+    c.health = byId.get(c.id)?.health;
+    c.recording = byId.get(c.id)?.recording;
+  }
   renderCams(); draw();
 }
 
@@ -278,6 +291,8 @@ function renderCams() {
     if (!c.simulated) {
       what = st ? `<span class="sdot" style="color:${st.color}" aria-hidden="true">${st.icon}</span> ${st.label}` : 'no stream report';
       if (h && h.status === 'online') what += ` · ${fmt(h.fps, 0)} fps · ${h.width}×${h.height} ${escapeHTML(h.codec)}`;
+      const rs = recStatus(c);
+      if (rs) what += `<br><span class="sdot" style="color:${rs.color}" aria-hidden="true">${rs.icon}</span> ${rs.label}`;
     }
     const cal = CV.can('config:write') // REQ-013-9
       ? `<a href="calibrate.html?camera=${encodeURIComponent(c.id)}" title="Open in the calibration studio">Calibrate</a>` : '';
@@ -514,6 +529,11 @@ function onHover(e) {
       stream = st ? `${st.icon} ${st.label}` : 'No stream report yet';
       if (h && h.status === 'online') stream += ` · ${fmt(h.fps, 1)} fps · ${fmt(h.bitrate_kbps / 1000, 1)} Mbit/s`;
       if (h && h.status !== 'online' && h.last_error) stream += `<br><span class="muted">${escapeHTML(h.last_error)}</span>`;
+      const rs = recStatus(cam);
+      if (rs) {
+        stream += `<br>${rs.icon} ${rs.label}`;
+        if (cam.recording.mode !== 'off') stream += ` · keeps ${cam.recording.retention_days} days`;
+      }
     }
     html = `<b>${escapeHTML(cam.name)}</b><br>${stream}<br>Range ${fmt(cam.max_range_m, 0)} m`;
   } else {

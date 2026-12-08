@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"campusvision/internal/auth"
 	"campusvision/internal/geo"
 	"campusvision/internal/mapsvc"
+	"campusvision/internal/recording"
 	"campusvision/internal/store"
 )
 
@@ -28,6 +30,8 @@ type apiStore interface {
 	FloorPlace(ctx context.Context, floorID string) (store.Place, error)
 	FloorPlaces(ctx context.Context) (map[string]store.Place, error)
 	ListAudit(ctx context.Context, f store.AuditFilter) ([]store.AuditRecord, error)
+	CameraSegments(ctx context.Context, camID string, from, to time.Time) ([]recording.Segment, error)
+	RecordingStorage(ctx context.Context) (*recording.Storage, []recording.Stats, error)
 }
 
 // API holds the HTTP handlers.
@@ -38,6 +42,8 @@ type API struct {
 	relay *relaySyncer // nil when the relay is disabled
 	snap  requester    // NATS, for relay snapshots (REQ-012-1)
 	auth  *auth.Auth
+	// Default recording retention in days (RECORDING_RETENTION_DAYS, SPEC-014).
+	retentionDays int
 }
 
 const maxRange = 31 * 24 * time.Hour
@@ -66,6 +72,9 @@ func (a *API) routeTable() []route {
 		{"POST /v1/cameras", auth.ConfigWrite, a.upsertCamera},
 		{"POST /v1/cameras/{id}/calibration", auth.ConfigWrite, a.calibrate},
 		{"PUT /v1/cameras/{id}/roi", auth.ConfigWrite, a.setROI},
+		{"PUT /v1/cameras/{id}/recording", auth.ConfigWrite, a.setRecording},
+		{"GET /v1/cameras/{id}/recordings", auth.VideoView, a.listRecorded},
+		{"GET /v1/recording/storage", auth.ConfigWrite, a.recordingStorage},
 		{"POST /v1/onvif/probe", auth.ConfigWrite, a.onvifProbe},
 		{"POST /v1/onvif/discover", auth.ConfigWrite, a.onvifDiscover},
 		{"GET /v1/audit", auth.AuditRead, a.listAudit},
@@ -162,6 +171,8 @@ func errorKind(err error) string {
 		return "not found or out of scope"
 	case errors.Is(err, mapsvc.ErrInvalid):
 		return "invalid request"
+	case errors.Is(err, mapsvc.ErrConflict):
+		return "conflict"
 	case errors.As(err, &se):
 		return se.msg
 	}
@@ -193,6 +204,11 @@ func (a *API) getFloor(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !principal(r).Scope.Allows(f.SiteID, f.BuildingID) {
 		f, err = nil, store.ErrNotFound
 	}
+	if f != nil {
+		for i := range f.Cameras {
+			a.resolveRecording(&f.Cameras[i])
+		}
+	}
 	respond(w, f, err)
 }
 
@@ -208,7 +224,19 @@ func (a *API) getCoverage(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) getCamera(w http.ResponseWriter, r *http.Request) {
 	c, err := a.cameraInScope(r, r.PathValue("id"))
+	a.resolveRecording(c)
 	respond(w, c, err)
+}
+
+// resolveRecording fills a camera's effective retention and recording status. REQ-014-6
+func (a *API) resolveRecording(c *store.Camera) {
+	if c == nil {
+		return
+	}
+	if c.Recording == nil {
+		c.Recording = &recording.CameraInfo{Policy: recording.Policy{Mode: recording.Off}}
+	}
+	c.Recording.Resolve(time.Now(), a.retentionDays)
 }
 
 // credentialChange describes what a camera upsert does to the stored credentials (never them).
@@ -250,6 +278,7 @@ func (a *API) upsertCamera(w http.ResponseWriter, r *http.Request) {
 		a.relay.kick() // REQ-009-2
 	}
 	a.record(r, "camera.upsert", "camera:"+in.ID, err, details)
+	a.resolveRecording(c)
 	respond(w, c, err)
 }
 
@@ -299,7 +328,117 @@ func (a *API) setROI(w http.ResponseWriter, r *http.Request) {
 		c, err = a.svc.SetROI(r.Context(), id, in.Polygon)
 	}
 	a.record(r, "camera.roi", "camera:"+id, err, map[string]any{"vertices": len(in.Polygon)})
+	a.resolveRecording(c)
 	respond(w, c, err)
+}
+
+// REQ-014-2: PUT /v1/cameras/{id}/recording {mode, schedule, retention_days}. Relay sync applies
+// it at once (REQ-014-3).
+func (a *API) setRecording(w http.ResponseWriter, r *http.Request) {
+	var in recording.Policy
+	if err := decode(r, &in); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	id := r.PathValue("id")
+	var c *store.Camera
+	_, err := a.cameraInScope(r, id)
+	if err == nil {
+		c, err = a.svc.SetRecordingPolicy(r.Context(), id, in)
+	}
+	if err == nil {
+		a.relay.kick()
+	}
+	a.record(r, "camera.recording", "camera:"+id, err, map[string]any{"mode": in.Mode, "windows": len(in.Schedule),
+		"retention_days": in.RetentionDays})
+	a.resolveRecording(c)
+	respond(w, c, err)
+}
+
+// REQ-014-7: GET /v1/cameras/{id}/recordings?from&to, the recorded intervals (segments merged
+// across gaps under 2 s). Default range: the last 24 hours.
+func (a *API) listRecorded(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Get("from") == "" {
+		to := time.Now().UTC()
+		if s := q.Get("to"); s != "" {
+			if t, err := time.Parse(time.RFC3339, s); err == nil {
+				to = t
+			}
+		}
+		q.Set("from", to.Add(-24*time.Hour).Format(time.RFC3339))
+		r.URL.RawQuery = q.Encode()
+	}
+	from, to, err := timeRange(r)
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	id := r.PathValue("id")
+	if _, err := a.cameraInScope(r, id); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	segs, err := a.st.CameraSegments(r.Context(), id, from, to)
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	iv := recording.Merge(segs, recording.MergeGap)
+	for i := range iv { // clip to the requested range
+		if iv[i].Start.Before(from) {
+			iv[i].Start = from
+		}
+		if iv[i].End.After(to) {
+			iv[i].End = to
+		}
+	}
+	respond(w, map[string]any{"camera_id": id, "from": from, "to": to, "intervals": iv}, nil)
+}
+
+// storageReport is the body of GET /v1/recording/storage. REQ-014-7
+type storageReport struct {
+	TotalBytes  *uint64            `json:"total_bytes"`
+	FreeBytes   *uint64            `json:"free_bytes"`
+	UpdatedAt   *time.Time         `json:"updated_at"`
+	UsedBytes   int64              `json:"recordings_bytes"`
+	BytesPerDay int64              `json:"bytes_per_day"`
+	DaysToFull  *float64           `json:"days_until_full"`
+	Cameras     []cameraStorageRow `json:"cameras"`
+}
+
+type cameraStorageRow struct {
+	CameraID    string `json:"camera_id"`
+	Bytes       int64  `json:"bytes"`
+	BytesPerDay int64  `json:"bytes_per_day"`
+}
+
+// REQ-014-7: GET /v1/recording/storage. The volume serves every site, so it needs scope *.
+func (a *API) recordingStorage(w http.ResponseWriter, r *http.Request) {
+	if !principal(r).Scope.All {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "reason": "recording storage needs scope *"})
+		return
+	}
+	vol, stats, err := a.st.RecordingStorage(r.Context())
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	rep := storageReport{Cameras: []cameraStorageRow{}}
+	for _, s := range stats {
+		rep.Cameras = append(rep.Cameras, cameraStorageRow{CameraID: s.CameraID, Bytes: s.Bytes, BytesPerDay: s.BytesPerDay})
+		rep.UsedBytes += s.Bytes
+		rep.BytesPerDay += s.BytesPerDay
+	}
+	if vol != nil {
+		total, free, at := vol.TotalBytes, vol.FreeBytes, vol.UpdatedAt
+		rep.TotalBytes, rep.FreeBytes, rep.UpdatedAt = &total, &free, &at
+		if rep.BytesPerDay > 0 {
+			d := math.Round(float64(free)/float64(rep.BytesPerDay)*10) / 10
+			rep.DaysToFull = &d
+		}
+	}
+	respond(w, rep, nil)
 }
 
 // REQ-013-7: GET /v1/audit?from&to&actor&action&limit, newest first. The log spans every site,
@@ -500,6 +639,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 		writeJSON(w, http.StatusOK, v)
 	case errors.Is(err, mapsvc.ErrInvalid):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	case errors.Is(err, mapsvc.ErrConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	default:

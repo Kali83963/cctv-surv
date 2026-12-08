@@ -51,8 +51,8 @@ The gateway signs browsers in through Keycloak (OIDC) and keeps the tokens itsel
 |---|---|
 | `viewer` | maps, coverage, heatmaps, time series, jobs |
 | `operator` | + the live stream |
-| `security` | + camera snapshots (video) |
-| `admin` | + cameras, credentials, calibration, ROI, ONVIF, the audit log |
+| `security` | + camera snapshots (video) and the list of what was recorded |
+| `admin` | + cameras, credentials, calibration, ROI, recording policy and storage, ONVIF, the audit log |
 
 Users are limited to the sites or buildings in their `cv_scope` attribute (`*`, `site:<id>`, `building:<id>`). Anything outside it answers 404.
 
@@ -89,7 +89,8 @@ The `curl` examples below call admin routes. Either give the service account the
 
 **Audit log** (`GET /v1/audit?from&to&actor&action&limit`, admin with scope `*`). It records:
 - every snapshot (`video.snapshot`)
-- every camera change, calibration and ROI (`camera.*`)
+- every camera change, calibration, ROI and recording policy (`camera.*`)
+- every retention run that deleted recordings (`recording.retention`, actor `system`)
 - every ONVIF probe and discovery (`onvif.*`)
 - every sign-in, sign-out and failed sign-in (`auth.*`)
 - every refused request (`access.denied`)
@@ -180,6 +181,36 @@ Open the map, then **Calibrate** next to a camera (or `http://localhost:8080/cal
 
 API: `GET /v1/cameras/{id}/snapshot`, `POST /v1/cameras/{id}/calibration?dry_run=true`, `PUT /v1/cameras/{id}/roi {"polygon": [{"x":0,"y":360}, ...]}` (an empty polygon means the whole image).
 
+## Recording (SPEC-014)
+
+MediaMTX records cameras to the `recordings` volume as fMP4 segments of 60 s, by stream copy (no re-encoding): `/recordings/cam/<camera-id>/<UTC start>_Z.mp4`. The `recorder-index` service lists completed segments in Postgres every 10 s, deletes old ones and watches free space. Recordings are never served over HTTP.
+
+Recording is **off** for every camera until an admin turns it on (recording people is a privacy decision). Only real cameras with a stream can record. Turn it on for the test camera:
+
+```bash
+curl -X PUT localhost:8080/v1/cameras/cam-testcam/recording -H 'Content-Type: application/json' -d '{"mode": "continuous"}'
+# or on a weekly schedule, in the site's time zone (a window may cross midnight), keeping 30 days:
+curl -X PUT localhost:8080/v1/cameras/cam-testcam/recording -H 'Content-Type: application/json' -d '{
+  "mode": "scheduled", "retention_days": 30,
+  "schedule": [{"days": ["mon","tue","wed","thu","fri"], "from": "07:00", "to": "19:00"}]}'
+```
+
+Then check it:
+- **Segments:** `docker compose exec mediamtx ls -l /recordings/cam/cam-testcam` shows a new file every minute.
+- **Status:** `GET /v1/cameras/cam-testcam` has a `recording` block. Its `status` is `recording` (a segment ended in the last 2 min), `stalled` (should record, nothing for 2 min), `idle` (outside the schedule), `error` (newest segment corrupt) or `off`. The UI's camera list shows it too.
+- **What was recorded:** `GET /v1/cameras/cam-testcam/recordings?from&to` (security, admin) returns the recorded intervals.
+- **Storage:** `GET /v1/recording/storage` (admin, scope `*`) returns the volume's size and free space, bytes per camera and the days until full at the current rate.
+- **Retention:** every 10 minutes, segments older than the camera's retention are deleted, and the run is recorded in the audit log (`recording.retention`). To try it, copy a segment to a name 20 days old (`.../2026-11-18_10-00-00-000000_Z.mp4`) and restart `recorder-index`.
+
+| Variable | Service | Default | Purpose |
+|---|---|---|---|
+| `RECORDING_RETENTION_DAYS` | api-gateway, recorder-index | `14` | Retention of cameras without their own |
+| `RECORDING_MIN_FREE_PCT` | recorder-index | `10` | Below this, the oldest segments are deleted (each camera keeps its newest); `0` turns it off |
+| `RECORDINGS_DIR` | recorder-index | `/recordings` | The volume MediaMTX records to |
+| `RECORDING_SCAN_INTERVAL` | recorder-index | `10s` | How often new segments are indexed |
+
+Encryption at rest is the deployment's disk encryption. In compose, `recorder-index` runs as root because MediaMTX writes the volume as root; in production, run both as one service user that owns the volume.
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
@@ -219,9 +250,12 @@ Every `/v1` route needs a signed-in user with the permission shown (SPEC-013). `
 | GET | `/v1/audit?from&to&actor&action&limit` (admin) | REQ-013-7 |
 | GET | `/v1/cameras/{id}/snapshot` (security, admin; audited) | REQ-012-1 |
 | PUT | `/v1/cameras/{id}/roi` (admin) | REQ-012-3 |
+| PUT | `/v1/cameras/{id}/recording` `{mode, schedule, retention_days}` (admin; audited) | REQ-014-2 |
+| GET | `/v1/cameras/{id}/recordings?from&to` (security, admin) | REQ-014-7 |
+| GET | `/v1/recording/storage` (admin, scope `*`) | REQ-014-7 |
 | GET | `/v1/sites` | REQ-003-2 |
 | GET | `/v1/floors/{id}` (cameras include `health`, REQ-009-5) | REQ-003-3 |
-| GET | `/v1/cameras/{id}` | REQ-009-5 |
+| GET | `/v1/cameras/{id}` (includes `recording`, REQ-014-6) | REQ-009-5 |
 | POST | `/v1/onvif/probe` `{address, username, password}` | REQ-008-3/4 |
 | POST | `/v1/onvif/discover` `{timeout_ms}` | REQ-008-1 |
 | GET | `/v1/floors/{id}/coverage` | REQ-003-6 |

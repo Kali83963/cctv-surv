@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"campusvision/internal/geo"
+	"campusvision/internal/recording"
 )
 
 // Site with nested buildings and floors (REQ-003-2).
@@ -102,6 +103,8 @@ type Camera struct {
 	Simulated      bool          `json:"simulated"`
 	Health         *CameraHealth `json:"health,omitempty"` // REQ-009-5; nil until a worker reports
 	HasCredentials bool          `json:"has_credentials"`  // REQ-008-5: credentials themselves are never returned
+	// Recording policy and status (SPEC-014 REQ-014-6). The API resolves the status per request.
+	Recording *recording.CameraInfo `json:"recording"`
 }
 
 // FOVPolygons parses the stored (clipped) FOV.
@@ -383,8 +386,11 @@ const cameraSelect = `SELECT c.id, c.site_id, c.floor_id, c.name, c.vendor, c.mo
 	h.camera_id IS NOT NULL, COALESCE(h.status,''), COALESCE(h.fps,0), COALESCE(h.bitrate_kbps,0), COALESCE(h.codec,''),
 	COALESCE(h.width,0), COALESCE(h.height,0), h.last_frame_at, COALESCE(h.reconnects,0), COALESCE(h.last_error,''),
 	COALESCE(h.updated_at, now()), COALESCE(h.updated_at < now() - interval '15 seconds', false),
-	EXISTS (SELECT 1 FROM camera_secrets s WHERE s.camera_id = c.id)
-	FROM cameras c LEFT JOIN camera_health h ON h.camera_id = c.id`
+	EXISTS (SELECT 1 FROM camera_secrets s WHERE s.camera_id = c.id),
+	c.recording_mode, c.recording_schedule, c.recording_retention_days, c.recording_updated_at,
+	COALESCE((SELECT timezone FROM sites WHERE id = c.site_id), 'UTC'),
+	rs.last_segment_end, COALESCE(rs.last_corrupt, false), rs.oldest_segment_start, COALESCE(rs.bytes, 0), COALESCE(rs.bytes_per_day, 0)
+	FROM cameras c LEFT JOIN camera_health h ON h.camera_id = c.id LEFT JOIN recording_stats rs ON rs.camera_id = c.id`
 
 func scanCamera(row pgx.Row) (Camera, error) {
 	var c Camera
@@ -396,13 +402,22 @@ func scanCamera(row pgx.Row) (Camera, error) {
 	var hasHealth, stale bool
 	var hl CameraHealth
 	var hfps, hkbps float32
+	var rec recording.CameraInfo
+	var recMode string
+	var recSched []byte
+	var recDays *int
 	err := row.Scan(&c.ID, &c.SiteID, &c.FloorID, &c.Name, &c.Vendor, &c.Model, &c.StreamURL, &c.Status, &fps,
 		&c.Position.X, &c.Position.Y, &pose, &h, &c.ImageW, &c.ImageH, &c.MaxRangeM, &fov, &c.CalibrationErrorM, &calib, &roi, &c.Simulated,
 		&hasHealth, &hl.Status, &hfps, &hkbps, &hl.Codec, &hl.Width, &hl.Height, &hl.LastFrameAt, &hl.Reconnects,
-		&hl.LastError, &hl.UpdatedAt, &stale, &c.HasCredentials)
+		&hl.LastError, &hl.UpdatedAt, &stale, &c.HasCredentials,
+		&recMode, &recSched, &recDays, &rec.PolicySetAt, &rec.Timezone,
+		&rec.LastSegmentEnd, &rec.LastCorrupt, &rec.OldestSegmentStart, &rec.Bytes, &rec.BytesPerDay)
 	if err != nil {
 		return c, err
 	}
+	rec.Policy = policyFrom(recMode, recSched, recDays)
+	rec.CanRecord = !c.Simulated && c.StreamURL != ""
+	c.Recording = &rec
 	if hasHealth {
 		hl.FPS, hl.BitrateKbps = round1(float64(hfps)), round1(float64(hkbps))
 		if stale {

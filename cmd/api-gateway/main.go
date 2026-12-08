@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
+	_ "time/tzdata" // site time zones for recording schedules (SPEC-014); the image has no zoneinfo
 
 	"github.com/nats-io/nats.go"
 
@@ -78,7 +80,11 @@ func main() {
 		slog.Info("authentication: OIDC", "issuer", acfg.Issuer, "client", acfg.ClientID, "public_url", acfg.PublicURL)
 	}
 	go au.Run(ctx)
-	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au}
+	retention, err := strconv.Atoi(config.Env("RECORDING_RETENTION_DAYS", "14"))
+	if err != nil || retention < 1 || retention > 365 {
+		fatal("RECORDING_RETENTION_DAYS", errors.New("must be a number of days, 1..365"))
+	}
+	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
 		api.relay = newRelaySyncer(st, relayAPI, box)
 		go api.relay.run(ctx)

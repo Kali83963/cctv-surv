@@ -13,6 +13,8 @@ x-appenv: &appenv
   CV_SECRET_KEY: ${CV_SECRET_KEY:-+rKUeZVhgKa0hmjyTKBS+/j3VofV/AsjtFcL6rvXK10=}
   RELAY_API_URL: http://mediamtx:9997
   RELAY_RTSP_URL: rtsp://mediamtx:8554
+  # Recording (SPEC-014): default retention per camera; a camera's policy may override it.
+  RECORDING_RETENTION_DAYS: "14"
 
 services:
   postgres:
@@ -34,10 +36,11 @@ services:
     ports: ["4222:4222", "8222:8222"]
     volumes: [natsdata:/data]
 
-  # RTSP relay (SPEC-009, ADR-009): pulls each camera once; analytics and later recording read from it.
+  # RTSP relay (SPEC-009, ADR-009): pulls each camera once; analytics read from it, and it records
+  # cameras whose policy says so to fMP4 segments in the recordings volume (SPEC-014, ADR-018).
   mediamtx:
     image: bluenviron/mediamtx:1-ffmpeg
-    volumes: ["./deploy/mediamtx/mediamtx.yml:/mediamtx.yml:ro", "clips:/clips:ro"]
+    volumes: ["./deploy/mediamtx/mediamtx.yml:/mediamtx.yml:ro", "clips:/clips:ro", "recordings:/recordings"]
     ports: ["8554:8554", "9997:9997"]
 
   # Person detector over the KServe v2 gRPC API (SPEC-010). Dev: OpenVINO Model Server on CPU
@@ -91,6 +94,20 @@ services:
     environment: *appenv
     depends_on: [api-gateway]
 
+  # Indexes the recorded segments and enforces retention (SPEC-014). Shares the recordings volume
+  # with MediaMTX, which writes as root; deleting segments needs the same user. Production: run
+  # both as one unprivileged service user that owns the volume.
+  recorder-index:
+    profiles: [app]
+    build: { context: ., args: { SERVICE: recorder-index } }
+    user: "0:0"
+    environment:
+      <<: *appenv
+      RECORDINGS_DIR: /recordings
+      RECORDING_MIN_FREE_PCT: "10"
+    volumes: ["recordings:/recordings"]
+    depends_on: [api-gateway]
+
   vision-worker:
     profiles: [app]
     build: { context: ., target: vision-worker } # cgo + FFmpeg image (ADR-014)
@@ -103,3 +120,4 @@ volumes:
   pgdata: {}
   natsdata: {}
   clips: {} # test footage for synthetic cameras (README: "Pedestrian test camera"); never committed
+  recordings: {} # recorded camera video (SPEC-014); never served over HTTP

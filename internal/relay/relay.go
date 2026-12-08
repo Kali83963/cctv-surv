@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"campusvision/internal/recording"
 )
 
 // Prefix marks the paths this package manages. Other paths are never touched. REQ-009-2
@@ -84,16 +86,67 @@ type PathConf struct {
 	Source         string `json:"source"`
 	SourceOnDemand bool   `json:"sourceOnDemand"`
 	RTSPTransport  string `json:"rtspTransport,omitempty"`
+	// Recording (SPEC-014 REQ-014-1): fMP4 by stream copy. MediaMTX's own deletion is off
+	// (recordDeleteAfter 0): recorder-index owns retention (ADR-018 D4).
+	Record                bool   `json:"record"`
+	RecordPath            string `json:"recordPath,omitempty"`
+	RecordFormat          string `json:"recordFormat,omitempty"`
+	RecordPartDuration    string `json:"recordPartDuration,omitempty"`
+	RecordSegmentDuration string `json:"recordSegmentDuration,omitempty"`
+	RecordDeleteAfter     string `json:"recordDeleteAfter,omitempty"`
 }
 
-func confFor(source string) PathConf {
+// Want is the desired state of one camera's path.
+type Want struct {
+	Source string // RTSP URL, possibly with credentials
+	Record bool   // the camera's recording policy says record now
+}
+
+// Recording settings of every managed path (REQ-014-1).
+const (
+	RecordPath            = recording.PathTemplate
+	RecordFormat          = recording.Format
+	recordPartDuration    = "1s"
+	recordSegmentDuration = "60s"
+	recordDeleteAfter     = "0s"
+)
+
+func confFor(w Want) PathConf {
 	// Always-on pull over TCP: analytics reads continuously, and TCP survives lossy links.
-	return PathConf{Source: source, SourceOnDemand: false, RTSPTransport: "tcp"}
+	return PathConf{Source: w.Source, SourceOnDemand: false, RTSPTransport: "tcp",
+		Record: w.Record, RecordPath: RecordPath, RecordFormat: RecordFormat,
+		RecordPartDuration: recordPartDuration, RecordSegmentDuration: recordSegmentDuration,
+		RecordDeleteAfter: recordDeleteAfter}
 }
 
-// List returns the configured paths under Prefix: path name → source.
-func (c *Client) List(ctx context.Context) (map[string]string, error) {
-	out := map[string]string{}
+// sameDuration compares MediaMTX durations ("60s" and "1m0s" are equal; "" is zero).
+func sameDuration(a, b string) bool {
+	if a == b {
+		return true
+	}
+	parse := func(s string) (time.Duration, bool) {
+		if s == "" {
+			return 0, true
+		}
+		d, err := time.ParseDuration(s)
+		return d, err == nil
+	}
+	x, ok1 := parse(a)
+	y, ok2 := parse(b)
+	return ok1 && ok2 && x == y
+}
+
+// recordingMatches reports whether a listed path already has the wanted recording settings.
+func recordingMatches(have PathConf, w Want) bool {
+	return have.Record == w.Record && have.RecordPath == RecordPath && have.RecordFormat == RecordFormat &&
+		sameDuration(have.RecordPartDuration, recordPartDuration) &&
+		sameDuration(have.RecordSegmentDuration, recordSegmentDuration) &&
+		sameDuration(have.RecordDeleteAfter, recordDeleteAfter)
+}
+
+// List returns the configured paths under Prefix, by name.
+func (c *Client) List(ctx context.Context) (map[string]PathConf, error) {
+	out := map[string]PathConf{}
 	for page := 0; ; page++ {
 		var res struct {
 			PageCount int        `json:"pageCount"`
@@ -105,7 +158,7 @@ func (c *Client) List(ctx context.Context) (map[string]string, error) {
 		}
 		for _, p := range res.Items {
 			if strings.HasPrefix(p.Name, Prefix) {
-				out[p.Name] = p.Source
+				out[p.Name] = p
 			}
 		}
 		if page+1 >= res.PageCount {
@@ -121,9 +174,9 @@ type Result struct {
 
 func (r Result) Changed() bool { return len(r.Added)+len(r.Patched)+len(r.Deleted) > 0 }
 
-// Sync makes the managed paths equal to want (camera ID → source URL). Idempotent. REQ-009-2
-// It continues past individual path errors and returns the first one.
-func (c *Client) Sync(ctx context.Context, want map[string]string) (Result, error) {
+// Sync makes the managed paths equal to want (camera ID → source and recording). Idempotent.
+// It continues past individual path errors and returns the first one. REQ-009-2, REQ-014-1
+func (c *Client) Sync(ctx context.Context, want map[string]Want) (Result, error) {
 	have, err := c.List(ctx)
 	if err != nil {
 		return Result{}, err
@@ -141,22 +194,22 @@ func (c *Client) Sync(ctx context.Context, want map[string]string) (Result, erro
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		name, src := PathName(id), want[id]
+		name, w := PathName(id), want[id]
 		cur, exists := have[name]
 		switch {
 		case !exists:
-			err := c.do(ctx, http.MethodPost, "/v3/config/paths/add/"+name, confFor(src), nil)
+			err := c.do(ctx, http.MethodPost, "/v3/config/paths/add/"+name, confFor(w), nil)
 			keep(err)
 			if err == nil {
 				res.Added = append(res.Added, name)
-				c.remember(name, src)
+				c.remember(name, w.Source)
 			}
-		case !c.unchanged(name, cur, src):
-			err := c.do(ctx, http.MethodPatch, "/v3/config/paths/patch/"+name, confFor(src), nil)
+		case !c.unchanged(name, cur.Source, w.Source) || !recordingMatches(cur, w):
+			err := c.do(ctx, http.MethodPatch, "/v3/config/paths/patch/"+name, confFor(w), nil)
 			keep(err)
 			if err == nil {
 				res.Patched = append(res.Patched, name)
-				c.remember(name, src)
+				c.remember(name, w.Source)
 			}
 		}
 	}

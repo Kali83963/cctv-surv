@@ -16,6 +16,7 @@ import (
 	"campusvision/internal/auth/authtest"
 	"campusvision/internal/geo"
 	"campusvision/internal/mapsvc"
+	"campusvision/internal/recording"
 	"campusvision/internal/secrets"
 	"campusvision/internal/store"
 )
@@ -25,6 +26,9 @@ type fakeStore struct {
 	mu      sync.Mutex
 	floors  map[string]store.Floor
 	cameras map[string]store.Camera
+	segs    []recording.Segment
+	storage *recording.Storage
+	stats   []recording.Stats
 }
 
 func newFakeStore() *fakeStore {
@@ -148,6 +152,34 @@ func (f *fakeStore) SetROI(_ context.Context, id string, roi geo.Polygon, _ stri
 func (f *fakeStore) ClipFOV(context.Context, string, string, geo.Point, float64) (json.RawMessage, error) {
 	return json.RawMessage(`null`), nil
 }
+func (f *fakeStore) SetRecordingPolicy(_ context.Context, id string, p recording.Policy) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.cameras[id]
+	if !ok {
+		return store.ErrNotFound
+	}
+	now := time.Now()
+	c.Recording = &recording.CameraInfo{Policy: p, PolicySetAt: &now, Timezone: "UTC", CanRecord: !c.Simulated && c.StreamURL != ""}
+	f.cameras[id] = c
+	return nil
+}
+func (f *fakeStore) CameraSegments(_ context.Context, id string, from, to time.Time) ([]recording.Segment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []recording.Segment{}
+	for _, s := range f.segs {
+		if s.CameraID == id && s.TStart.Before(to) && s.TEnd.After(from) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) RecordingStorage(context.Context) (*recording.Storage, []recording.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.storage, f.stats, nil
+}
 
 // fakeAudit records audit writes, or fails them.
 type fakeAudit struct {
@@ -201,7 +233,7 @@ func newGateway(t *testing.T) *gw {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.api = &API{st: g.st, svc: mapsvc.New(g.st), hub: newHub(), auth: au}
+	g.api = &API{st: g.st, svc: mapsvc.New(g.st), hub: newHub(), auth: au, retentionDays: 14}
 	g.api.routes(g.mux)
 	return g
 }
