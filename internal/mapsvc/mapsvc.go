@@ -12,12 +12,16 @@ import (
 	"strings"
 
 	"campusvision/internal/geo"
+	"campusvision/internal/recording"
 	"campusvision/internal/secrets"
 	"campusvision/internal/store"
 )
 
 // ErrInvalid marks client errors (HTTP 400).
 var ErrInvalid = errors.New("invalid request")
+
+// ErrConflict marks requests the camera's state does not allow (HTTP 409).
+var ErrConflict = errors.New("conflict")
 
 func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
@@ -35,6 +39,7 @@ type Store interface {
 	UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fovWKT string) error
 	SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWKT string) error
 	ClipFOV(ctx context.Context, floorID, fovWKT string, pos geo.Point, maxRange float64) (json.RawMessage, error)
+	SetRecordingPolicy(ctx context.Context, camID string, p recording.Policy) error
 }
 
 // Service is the map service.
@@ -288,6 +293,25 @@ func (s *Service) SetROI(ctx context.Context, cameraID string, roi geo.Polygon) 
 		wkt = fov.WKT()
 	}
 	if err := s.st.SetROI(ctx, cameraID, roi, wkt); err != nil {
+		return nil, err
+	}
+	return s.st.GetCamera(ctx, cameraID)
+}
+
+// SetRecordingPolicy validates and stores a camera's recording policy. Only a real camera with
+// a stream can record: any other mode than off is a conflict for the others. REQ-014-2
+func (s *Service) SetRecordingPolicy(ctx context.Context, cameraID string, p recording.Policy) (*store.Camera, error) {
+	cam, err := s.st.GetCamera(ctx, cameraID)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.Validate(); err != nil {
+		return nil, invalid("%v", strings.TrimPrefix(err.Error(), recording.ErrInvalidPolicy.Error()+": "))
+	}
+	if p.Mode != recording.Off && (cam.Simulated || cam.StreamURL == "") {
+		return nil, fmt.Errorf("%w: only a real camera with a stream can record", ErrConflict)
+	}
+	if err := s.st.SetRecordingPolicy(ctx, cameraID, p); err != nil {
 		return nil, err
 	}
 	return s.st.GetCamera(ctx, cameraID)

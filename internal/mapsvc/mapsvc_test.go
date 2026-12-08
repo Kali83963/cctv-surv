@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"campusvision/internal/geo"
+	"campusvision/internal/recording"
 	"campusvision/internal/store"
 )
 
@@ -128,6 +129,11 @@ func (f *fakeStore) SetROI(_ context.Context, _ string, roi geo.Polygon, _ strin
 }
 func (f *fakeStore) ClipFOV(context.Context, string, string, geo.Point, float64) (json.RawMessage, error) {
 	return json.RawMessage(`{"type":"MultiPolygon","coordinates":[]}`), nil
+}
+func (f *fakeStore) SetRecordingPolicy(_ context.Context, _ string, p recording.Policy) error {
+	f.writes = append(f.writes, "recording")
+	f.cam.Recording = &recording.CameraInfo{Policy: p}
+	return nil
 }
 
 func truePoints() []geo.Correspondence {

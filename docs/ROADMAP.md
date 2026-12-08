@@ -38,15 +38,15 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 
 ## M2: MVP for one pilot building, phase 1 🚧
 
-Branch `m2-auth`.
+Branches `m2-auth` (merged, PR #2), `m2-recording`.
 
 | # | Task | Spec | Status |
 |---|---|---|---|
 | 2.1 | Keycloak (OIDC) sign-in, roles and site/building scope, audit log (ADR-017) | [SPEC-013](specs/SPEC-013-auth-rbac-audit.md) | ✅ verified 2026-12-08 |
+| 2.2 | Recording service: MediaMTX fMP4 segments, `recorder-index`, retention, per-camera policy (ADR-018) | [SPEC-014](specs/SPEC-014-recording-service.md) | ✅ verified 2026-12-08 |
 
 Remaining M2 work:
 
-- Recording service: MediaMTX fMP4 segments + `recorder-index` + retention (plan §6.4)
 - Wall occlusion in FOV, pixels-per-metre quality layer
 - React + MapLibre + deck.gl UI (replaces the prototype UI, ADR-005)
 - Floor-plan upload and georeferencing (DXF/GeoJSON/PNG)

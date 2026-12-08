@@ -5,6 +5,50 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-08: M2.2 Recording service (SPEC-014)
+
+#### Added
+- Relay recording (REQ-014-1, ADR-018):
+  - Every `cam/<id>` path carries fMP4 recording settings: 60 s segments, 1 s parts, files at `/recordings/cam/<id>/<UTC start>_Z.mp4`.
+  - MediaMTX's own deletion is off.
+  - `record` follows the camera's policy.
+- Per-camera policy `off` / `continuous` / `scheduled`, with weekly windows in the site's time zone that may cross midnight, and `retention_days` from 1 to 365. Recording is off by default.
+  - `PUT /v1/cameras/{id}/recording` needs admin and scope, and is audited as `camera.recording`. It answers 400 for an invalid policy and 409 for a camera that cannot record (REQ-014-2).
+  - Relay sync wakes at each schedule boundary (REQ-014-3).
+- `recorder-index` service and `internal/recording` (REQ-014-4, REQ-014-5):
+  - It indexes completed segments every 10 s. A segment counts as complete when a newer one exists or it is unmodified for 2 min.
+  - It reads durations from the fMP4 boxes without reading the media data.
+  - Corrupt files are recorded once. After a restart, a full rescan reconciles the index with the files.
+  - Retention deletes by age (`RECORDING_RETENTION_DAYS`, default 14) and by free space (`RECORDING_MIN_FREE_PCT`, default 10%). The free-space guard keeps each camera's newest segment, and each run that deletes anything writes one `recording.retention` audit record.
+- Status (REQ-014-6):
+  - Cameras gain a `recording` block with policy, `status` (`off`, `idle`, `recording`, `stalled`, `error`), last and oldest segment, bytes and bytes per day.
+  - The UI camera list and tooltip show it, with icon and label.
+- `GET /v1/cameras/{id}/recordings?from&to` returns the recorded intervals, for security and admin (REQ-014-7).
+- `GET /v1/recording/storage` returns volume size, free space, bytes per camera and days until full, for admin with scope `*` (REQ-014-7).
+- Migration `0007_recording.sql` adds the policy columns, `recordings`, `recording_stats` and `recording_storage`.
+- Compose (REQ-014-10): a `recordings` volume, the `recorder-index` service, and `RECORDING_RETENTION_DAYS` in the shared environment.
+- Tests:
+  - `relay` `TestRecordConfig`, `mapsvc` `TestRecordingPolicyValidation`, and the gateway's `TestRecordingPolicyAPI`, `TestRecordedIntervals` and `TestStorageNeedsGlobalAdmin`.
+  - The `recording` package: schedules with DST, completeness, durations, rescan, corrupt segments, retention, free-space guard, status, stats, merging, and no stream URLs in logs.
+  - `decode` `TestSegmentDecodes` (`-tags ffmpeg`, REQ-014-8) and the store integration test `TestRecordingStore`.
+  - Fixtures: three MediaMTX segments.
+
+#### Changed
+- MediaMTX playback is off, and the dev relay config loses its `playback` permission (REQ-014-9).
+- `relay.Client.Sync` takes a `Want` per camera (source and record).
+- The api-gateway embeds `time/tzdata` for site time zones.
+
+#### Verified
+- Live on the dev stack:
+  - Continuous recording of the test camera, indexed by recorder-index.
+  - A 2-minute schedule window started and stopped at the exact second.
+  - The policy applied in the same second as the PUT.
+  - A 20-day-old segment was deleted with an audit record.
+  - The camera showed `stalled` within 2 min of pausing the relay, then recovered.
+  - The UI statuses checked in a browser as admin.
+- Defect found and fixed: `bytes_per_day` floored the elapsed time at an hour, which understated a new camera's rate (11.8 instead of 49 GB/day).
+- Contiguity (REQ-014-8) holds to the millisecond on a real-time source. In the dev stack, the ffmpeg test sources drift 5% under CPU load, and a `docker build` made MediaMTX drop recorder frames. Both are recorded in the SPEC-014 implementation notes.
+
 ### 2026-12-08: M2.1 Sign-in, roles, scope and audit log (SPEC-013)
 
 #### Added

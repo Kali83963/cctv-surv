@@ -81,15 +81,15 @@ func TestSyncAddsPatchesDeletes(t *testing.T) {
 		"testcam":     {Source: "publisher"},
 		"cam/old":     {Source: "rtsp://10.0.0.9/old"},
 		"cam/changed": {Source: "rtsp://10.0.0.2/a"},
-		"cam/same":    {Source: "rtsp://10.0.0.3/s", RTSPTransport: "tcp"},
+		"cam/same":    confFor(Want{Source: "rtsp://10.0.0.3/s"}),
 	}}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	c := New(srv.URL)
-	want := map[string]string{
-		"new":     "rtsp://10.0.0.1/stream1",
-		"changed": "rtsp://10.0.0.2/b",
-		"same":    "rtsp://10.0.0.3/s",
+	want := map[string]Want{
+		"new":     {Source: "rtsp://10.0.0.1/stream1"},
+		"changed": {Source: "rtsp://10.0.0.2/b"},
+		"same":    {Source: "rtsp://10.0.0.3/s"},
 	}
 	res, err := c.Sync(context.Background(), want)
 	if err != nil {
@@ -102,10 +102,10 @@ func TestSyncAddsPatchesDeletes(t *testing.T) {
 	if fake.paths["testcam"].Source != "publisher" {
 		t.Fatal("unmanaged path was modified")
 	}
-	if got := fake.paths["cam/new"]; got.Source != want["new"] || got.SourceOnDemand || got.RTSPTransport != "tcp" {
+	if got := fake.paths["cam/new"]; got.Source != want["new"].Source || got.SourceOnDemand || got.RTSPTransport != "tcp" {
 		t.Fatalf("cam/new conf %+v", got)
 	}
-	if fake.paths["cam/changed"].Source != want["changed"] {
+	if fake.paths["cam/changed"].Source != want["changed"].Source {
 		t.Fatal("cam/changed not patched")
 	}
 
@@ -126,7 +126,7 @@ func TestSyncErrorDoesNotLeakSource(t *testing.T) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	_, err := New(srv.URL).Sync(context.Background(), map[string]string{"a": "rtsp://user:secret@10.0.0.1/s"})
+	_, err := New(srv.URL).Sync(context.Background(), map[string]Want{"a": {Source: "rtsp://user:secret@10.0.0.1/s"}})
 	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "cam/a") {
 		t.Fatalf("error %v", err)
 	}
@@ -139,15 +139,15 @@ func TestSyncWithRedactedCredentials(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	c := New(srv.URL)
-	want := map[string]string{"sec": "rtsp://user:pw1@10.0.0.7/s"}
+	want := map[string]Want{"sec": {Source: "rtsp://user:pw1@10.0.0.7/s"}}
 	if res, err := c.Sync(context.Background(), want); err != nil || len(res.Added) != 1 {
 		t.Fatalf("add: %+v %v", res, err)
 	}
 	if res, err := c.Sync(context.Background(), want); err != nil || res.Changed() {
 		t.Fatalf("redacted source caused a change: %+v %v", res, err)
 	}
-	want["sec"] = "rtsp://user:pw2@10.0.0.7/s"
-	if res, _ := c.Sync(context.Background(), want); len(res.Patched) != 1 || fake.paths["cam/sec"].Source != want["sec"] {
+	want["sec"] = Want{Source: "rtsp://user:pw2@10.0.0.7/s"}
+	if res, _ := c.Sync(context.Background(), want); len(res.Patched) != 1 || fake.paths["cam/sec"].Source != want["sec"].Source {
 		t.Fatalf("password change not applied: %+v", res)
 	}
 	fresh := New(srv.URL)
@@ -156,5 +156,43 @@ func TestSyncWithRedactedCredentials(t *testing.T) {
 	}
 	if res, _ := fresh.Sync(context.Background(), want); res.Changed() {
 		t.Fatalf("then be stable: %+v", res)
+	}
+}
+
+// REQ-014-1: every managed path carries the recording settings; record follows the policy; a
+// path listed with MediaMTX's defaults (or durations in another spelling) is patched once, then
+// stable; toggling record patches the path.
+func TestRecordConfig(t *testing.T) {
+	fake := &fakeMediaMTX{paths: map[string]PathConf{
+		// Created before SPEC-014: MediaMTX's defaults would delete recordings after a day.
+		"cam/legacy": {Source: "rtsp://10.0.0.5/s", RTSPTransport: "tcp", RecordPath: "./recordings/%path/%Y-%m-%d_%H-%M-%S-%f",
+			RecordFormat: "fmp4", RecordPartDuration: "1s", RecordSegmentDuration: "1h0m0s", RecordDeleteAfter: "24h0m0s"},
+	}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	c := New(srv.URL)
+	want := map[string]Want{"legacy": {Source: "rtsp://10.0.0.5/s"}, "rec": {Source: "rtsp://10.0.0.6/s", Record: true}}
+	res, err := c.Sync(context.Background(), want)
+	if err != nil || strings.Join(res.Patched, ",") != "cam/legacy" || strings.Join(res.Added, ",") != "cam/rec" {
+		t.Fatalf("first sync %+v %v", res, err)
+	}
+	for name, rec := range map[string]bool{"cam/legacy": false, "cam/rec": true} {
+		got := fake.paths[name]
+		if got.Record != rec || got.RecordPath != "/recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z" || got.RecordFormat != "fmp4" ||
+			got.RecordPartDuration != "1s" || got.RecordSegmentDuration != "60s" || got.RecordDeleteAfter != "0s" {
+			t.Fatalf("%s conf %+v", name, got)
+		}
+	}
+	// MediaMTX lists durations in Go's spelling and a zero duration as "".
+	for name, p := range fake.paths {
+		p.RecordSegmentDuration, p.RecordDeleteAfter = "1m0s", ""
+		fake.paths[name] = p
+	}
+	if res, err := c.Sync(context.Background(), want); err != nil || res.Changed() {
+		t.Fatalf("not stable: %+v %v", res, err)
+	}
+	want["rec"] = Want{Source: "rtsp://10.0.0.6/s", Record: false}
+	if res, _ := c.Sync(context.Background(), want); strings.Join(res.Patched, ",") != "cam/rec" || fake.paths["cam/rec"].Record {
+		t.Fatalf("record off not applied: %+v", res)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"campusvision/internal/recording"
 )
 
 // CameraHealth is the latest stream health of a camera. REQ-009-5
@@ -49,21 +51,30 @@ func (s *Store) WriteCameraHealth(ctx context.Context, reports []HealthReport) e
 	return s.Pool.SendBatch(ctx, b).Close()
 }
 
-// StreamCamera is a camera that is ingested over RTSP.
+// StreamCamera is a camera that is ingested over RTSP, with its recording policy and its
+// site's time zone (SPEC-014 REQ-014-3).
 type StreamCamera struct {
 	ID, FloorID, StreamURL string
+	Recording              recording.Policy
+	Timezone               string
 }
 
 // ListStreamCameras returns every non-simulated camera with a stream URL. REQ-009-2, REQ-009-6
 func (s *Store) ListStreamCameras(ctx context.Context) ([]StreamCamera, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, floor_id, stream_url FROM cameras
-		WHERE NOT simulated AND stream_url <> '' ORDER BY id`)
+	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.floor_id, c.stream_url, c.recording_mode, c.recording_schedule,
+			c.recording_retention_days, COALESCE(s.timezone, 'UTC')
+		FROM cameras c LEFT JOIN sites s ON s.id = c.site_id
+		WHERE NOT c.simulated AND c.stream_url <> '' ORDER BY c.id`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (StreamCamera, error) {
 		var c StreamCamera
-		err := r.Scan(&c.ID, &c.FloorID, &c.StreamURL)
+		var mode string
+		var sched []byte
+		var days *int
+		err := r.Scan(&c.ID, &c.FloorID, &c.StreamURL, &mode, &sched, &days, &c.Timezone)
+		c.Recording = policyFrom(mode, sched, days)
 		return c, err
 	})
 }
