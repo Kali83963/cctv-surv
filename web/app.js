@@ -62,7 +62,9 @@ async function init() {
     sel.add(new Option(`${s.name} › ${b.name} › ${f.name}`, f.id));
   }
   if (!sel.options.length) {
-    status(CV.me.scope.length ? 'No floors yet. Run: go run ./tools/seed' : 'Your account has no sites or buildings assigned (cv_scope).');
+    status(CV.me.scope.includes('*') ? 'No floors yet. Run: go run ./tools/seed'
+      : CV.me.scope.length ? `No floors in your assigned sites or buildings (${CV.me.scope.join(', ')}).`
+        : 'Your account has no sites or buildings assigned (cv_scope).');
     return;
   }
   await loadFloor(sel.value);

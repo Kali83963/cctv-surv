@@ -42,7 +42,7 @@ Branch `m2-auth`.
 
 | # | Task | Spec | Status |
 |---|---|---|---|
-| 2.1 | Keycloak (OIDC) sign-in, roles and site/building scope, audit log (ADR-017) | [SPEC-013](specs/SPEC-013-auth-rbac-audit.md) | ✅ implemented 2026-12-08 (browser sign-in run pending) |
+| 2.1 | Keycloak (OIDC) sign-in, roles and site/building scope, audit log (ADR-017) | [SPEC-013](specs/SPEC-013-auth-rbac-audit.md) | ✅ verified 2026-12-08 |
 
 Remaining M2 work:
 

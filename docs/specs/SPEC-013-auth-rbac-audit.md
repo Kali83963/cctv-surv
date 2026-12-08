@@ -4,7 +4,7 @@
 |---|---|
 | Status | Implemented |
 | Milestone | M2.1 |
-| Revisions | 2026-12-08 r1: initial draft · r1 approved 2026-12-08 · implemented 2026-12-08 |
+| Revisions | 2026-12-08 r1: initial draft · r1 approved 2026-12-08 · implemented and verified in the browser 2026-12-08 |
 
 ## 1. Context
 The API is open to anyone who can reach port 8080. That includes camera snapshots, which are video (SPEC-012), camera configuration, and the ONVIF probe, which makes the gateway send requests to any address (SPEC-008 notes). Plan §14 requires authentication through the institution's identity provider, roles scoped by site or building, and an audit log of every video view and configuration change. Plan §3 picks Keycloak (OIDC) with RBAC in the gateway. This is the first M2 task because no pilot can run without it.
@@ -100,4 +100,7 @@ Differences from the spec and choices it left open:
 - **Discovery URL:** `OIDC_DISCOVERY_URL` was added for compose. Browsers reach Keycloak at `localhost:8081`, which is the issuer, and the gateway reaches it at `keycloak:8080` with `KC_HOSTNAME_BACKCHANNEL_DYNAMIC`.
 - **Admin-only scope attribute:** in the dev realm, `cv_scope` is a managed user-profile attribute that only admins can view and edit. Users cannot widen their own scope in the account console.
 - **Test locations:** the acceptance criteria name `config_test.go`. `TestOIDCConfigRequired` is in `internal/auth/config_test.go`, because the configuration is parsed there.
-- **Integration status:** the browser sign-in with each dev user (REQ-013-2 and REQ-013-9 integration) is still to be run.
+- **Browser verification (2026-12-08):** each dev user signed in through Keycloak in Chrome, and the controls and API answers matched D4 and D5. The full results are in the CHANGELOG. The run found and fixed two defects:
+  - the dev users' last name failed Keycloak's name validation;
+  - the UI told a scoped user to run the seed.
+- **Browser cache after an upgrade:** the static UI is served without cache headers, so after a gateway upgrade a browser can keep running the old JavaScript until a hard reload. The run hit this. It predates this spec and is left for the M2 UI rewrite.

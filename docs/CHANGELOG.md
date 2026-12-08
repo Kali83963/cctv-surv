@@ -54,7 +54,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
   - The gateway discovers the provider through `keycloak:8080` while keeping the public issuer.
   - `/v1/sites` answers 401 with `login_url`.
   - `/auth/login` redirects to Keycloak with PKCE S256, state and nonce.
-- **Pending:** a browser sign-in with each dev user (REQ-013-2 and REQ-013-9 integration).
+- Browser sign-in in Chrome against Keycloak, once per dev user (REQ-013-2, REQ-013-9):
+  - `viewer`:
+    - The Live tab is hidden and the page opens in History.
+    - There are no Calibrate links.
+    - The live stream, snapshot, ROI and audit routes each answer 403.
+    - The session cookie is not readable from JavaScript.
+  - `operator`: the live stream runs; snapshot and ROI answer 403.
+  - `security`: snapshots are served (and audited); ROI and the audit log answer 403.
+  - `admin`:
+    - Calibrate links appear.
+    - The studio loads, and its snapshot is audited.
+    - `/v1/audit` lists every login, logout, denial and snapshot of the run, with actor and client IP, in order.
+  - `viewer-science` (scope `building:science`):
+    - `/v1/sites` is empty.
+    - An existing floor and a missing one both answer 404.
+  - Sign-out ends the Keycloak session too: the next visit asks for credentials again.
+  - A session survived a gateway restart, because sessions are kept in Postgres.
+  - No session is left after signing out.
+  - The gateway log has no tokens, codes, cookies or client secret (REQ-013-10).
+
+#### Fixed (during verification)
+- Dev realm: the users' last name `(dev)` failed Keycloak's person-name validation, which forced an "Update Account Information" step at sign-in. It is now `Dev`.
+- UI: a scoped user whose scope matches no floor was told to run the seed. The UI now names the user's scope instead.
 
 ### 2026-12-07: M1.1 Protobuf event contracts (SPEC-007)
 

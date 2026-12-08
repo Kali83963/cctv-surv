@@ -100,7 +100,7 @@
       "email": "viewer@campus.test",
       "emailVerified": true,
       "firstName": "Vera",
-      "lastName": "(dev)",
+      "lastName": "Dev",
       "attributes": {
         "cv_scope": [
           "*"
@@ -125,7 +125,7 @@
       "email": "operator@campus.test",
       "emailVerified": true,
       "firstName": "Omar",
-      "lastName": "(dev)",
+      "lastName": "Dev",
       "attributes": {
         "cv_scope": [
           "*"
@@ -150,7 +150,7 @@
       "email": "security@campus.test",
       "emailVerified": true,
       "firstName": "Sam",
-      "lastName": "(dev)",
+      "lastName": "Dev",
       "attributes": {
         "cv_scope": [
           "*"
@@ -175,7 +175,7 @@
       "email": "admin@campus.test",
       "emailVerified": true,
       "firstName": "Ada",
-      "lastName": "(dev)",
+      "lastName": "Dev",
       "attributes": {
         "cv_scope": [
           "*"
@@ -200,7 +200,7 @@
       "email": "viewer-science@campus.test",
       "emailVerified": true,
       "firstName": "Sci",
-      "lastName": "(dev)",
+      "lastName": "Dev",
       "attributes": {
         "cv_scope": [
           "building:science"
