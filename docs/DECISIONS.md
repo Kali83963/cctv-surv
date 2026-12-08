@@ -222,3 +222,22 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - The simulator stops seeing through walls.
   - Glass and low partitions need a later spec (per-wall properties).
 
+
+## ADR-020: Floor plans are fitted into the fixed floor frame; geometry is one versioned document
+- **Date:** 2026-12-08 · **Status:** Accepted (SPEC-016 D1–D7)
+- **Context:**
+  - Floors, walls and zones come only from the seed file. A pilot building needs its real plan, imported and georeferenced (plan §8.1).
+  - Since SPEC-015, walls drive coverage and ownership.
+  - The aggregator caches zones until restart.
+- **Decision:**
+  - Read PNG/JPEG (background), GeoJSON and ASCII DXF with pure-Go readers: no GDAL/cgo, and no new module. DWG, PDF and IMDF are converted outside the product.
+  - The floor frame never moves. A plan is mapped into it by a similarity transform (≥ 2 control points) or an affine one (≥ 3), with per-point errors and leave-one-out RMS.
+  - One plan image per floor in Postgres (`bytea`, ≤ 20 MB, metadata stripped). Object storage is not justified yet.
+  - Walls and zones are edited as one document with optimistic concurrency (`version`, 409 on conflict). Import only converts; saving is the single write path, validated, audited, and followed by `RecomputeFloor`.
+  - A floor's grid is fixed once it has analytics data.
+  - `ConfigVersion` covers floors and zones. The vision-worker and the aggregator reload on it.
+- **Consequences:**
+  - Admins can onboard a building without editing seed files.
+  - Calibrations and history stay valid across plan changes.
+  - A badly drawn plan cannot shift existing data; it can only be refitted.
+  - A floor whose drawing is larger than its grid needs a new floor (or a later re-grid spec).

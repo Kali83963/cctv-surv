@@ -228,6 +228,16 @@ Each cell belongs to the camera that shows it best, and the vision-worker counts
 |---|---|---|---|
 | `DETECTOR_INPUT_PX` | api-gateway, vision-worker | `640` | The detector's input size. Set it in the shared environment so ownership and the quality layer agree |
 
+## Floor plans and the floor editor (SPEC-016)
+
+Admins edit a floor at `floor.html` (the **Edit floor** link on the map):
+- **Plan image.** Upload a PNG or JPEG (up to 20 MB and 10 000 px a side; SVG is refused). EXIF, text and comment metadata are removed before it is stored. Georeference it by clicking recognisable points on the plan and giving their floor position in metres, typed or clicked. Two points fix a similarity (scale, rotation, shift); use affine with three or more for a stretched scan. Each point shows its error, and the one whose removal improves the fit most is flagged. **Preview on the floor** shows the fit before you save it. The main map then shows the plan under the walls (**Floor plan** layer).
+- **Import.** A DXF (ASCII; LINE, LWPOLYLINE, POLYLINE, ARC, CIRCLE and blocks) or GeoJSON file is converted to floor metres and shown; nothing is stored until you add its walls or zones and save. By default DXF layers whose name contains `WALL` are used; pick others from the layer list. Units come from `$INSUNITS` unless you choose them.
+- **Walls and zones.** Draw walls (ends snap to corners, Shift keeps 0°/90°), cut door gaps of a given width, draw zones and set their name, kind and capacity.
+- **Save** sends the whole geometry with the version it was read at. If someone else saved first you get a conflict and can reload; validation problems point at the wall or zone concerned. Saving recomputes the cameras' views at once, and the vision-worker and analytics-aggregator pick up the new zones within 15 s.
+
+The floor frame never moves: the plan is fitted into it. A floor's grid (origin, size, cell) cannot change once it has analytics data, so heatmaps stay comparable.
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
@@ -282,3 +292,12 @@ Every `/v1` route needs a signed-in user with the permission shown (SPEC-013). `
 | GET | `/v1/floors/{id}/timeseries?from&to&step=&job=` | REQ-005-7 |
 | GET | `/v1/floors/{id}/live` (SSE) | REQ-005-5 |
 | GET | `/v1/jobs` | REQ-005-8 |
+| PUT | `/v1/sites/{id}` `{name, timezone}` (admin, scope `*`; audited) | REQ-016-1 |
+| PUT | `/v1/buildings/{id}` `{site_id, name}` (admin; audited) | REQ-016-1 |
+| PUT | `/v1/floors/{id}` `{building_id, name, level, origin_x, origin_y, width_m, height_m, cell_m}` (admin; audited) | REQ-016-1, REQ-016-7 |
+| GET | `/v1/floors/{id}/geometry` | REQ-016-6 |
+| PUT | `/v1/floors/{id}/geometry` `{version, walls, zones}` (admin; audited; 409 when stale) | REQ-016-6 |
+| POST | `/v1/floors/{id}/plan` (admin; raw PNG/JPEG body; audited) | REQ-016-2 |
+| PUT | `/v1/floors/{id}/plan/georef` `{transform, points, dry_run}` (admin; audited unless a dry run) | REQ-016-3 |
+| GET | `/v1/floors/{id}/plan/image` (ETag) | REQ-016-9 |
+| POST | `/v1/floors/{id}/import?format=dxf\|geojson&layers&units&transform&points` (admin; raw body; stores nothing) | REQ-016-4 |

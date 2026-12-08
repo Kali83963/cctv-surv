@@ -118,3 +118,17 @@ func TestLastObservationDecidesOwnership(t *testing.T) {
 		t.Fatalf("zones: %+v", z)
 	}
 }
+
+// REQ-016-8: after SetDef, windows that close count people in the new zones, including the
+// window that was already open.
+func TestSetDefNewZones(t *testing.T) {
+	a := NewFloorAgg(def(), "")
+	a.Add(batch("c1", 10_000, det(1, 1, 1, true), det(2, 7, 1, true)))
+	d := def()
+	d.Zones = []ZoneDef{{ID: "all", Name: "All", Capacity: 9, Poly: geo.Poly(0, 0, 10, 0, 10, 10, 0, 10)}}
+	a.SetDef(d)
+	got := a.FlushAll()
+	if len(got) != 1 || len(got[0].Zones) != 1 || got[0].Zones[0].ZoneID != "all" || got[0].Zones[0].Count != 2 {
+		t.Fatalf("zones after SetDef: %+v", got)
+	}
+}

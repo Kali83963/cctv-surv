@@ -32,17 +32,21 @@ type apiStore interface {
 	ListAudit(ctx context.Context, f store.AuditFilter) ([]store.AuditRecord, error)
 	CameraSegments(ctx context.Context, camID string, from, to time.Time) ([]recording.Segment, error)
 	RecordingStorage(ctx context.Context) (*recording.Storage, []recording.Stats, error)
-	CameraConfigVersion(ctx context.Context) (string, error)
+	ConfigVersion(ctx context.Context) (string, error)
+	BuildingSite(ctx context.Context, id string) (string, error)
+	GetPlanImage(ctx context.Context, floorID string) ([]byte, string, string, error)
 }
 
 // API holds the HTTP handlers.
 type API struct {
-	st    apiStore
-	svc   *mapsvc.Service
-	hub   *hub
-	relay *relaySyncer // nil when the relay is disabled
-	snap  requester    // NATS, for relay snapshots (REQ-012-1)
-	auth  *auth.Auth
+	st  apiStore
+	svc *mapsvc.Service
+	// floors edits sites, buildings, floors, plans and geometry (SPEC-016).
+	floors *mapsvc.Floors
+	hub    *hub
+	relay  *relaySyncer // nil when the relay is disabled
+	snap   requester    // NATS, for relay snapshots (REQ-012-1)
+	auth   *auth.Auth
 	// Default recording retention in days (RECORDING_RETENTION_DAYS, SPEC-014).
 	retentionDays int
 	// detectorPx is DETECTOR_INPUT_PX (REQ-015-10); 0 means the default.
@@ -83,6 +87,15 @@ func (a *API) routeTable() []route {
 		{"POST /v1/onvif/probe", auth.ConfigWrite, a.onvifProbe},
 		{"POST /v1/onvif/discover", auth.ConfigWrite, a.onvifDiscover},
 		{"GET /v1/audit", auth.AuditRead, a.listAudit},
+		{"PUT /v1/sites/{id}", auth.ConfigWrite, a.putSite},
+		{"PUT /v1/buildings/{id}", auth.ConfigWrite, a.putBuilding},
+		{"PUT /v1/floors/{id}", auth.ConfigWrite, a.putFloor},
+		{"GET /v1/floors/{id}/geometry", auth.AggregatesRead, a.getGeometry},
+		{"PUT /v1/floors/{id}/geometry", auth.ConfigWrite, a.putGeometry},
+		{"POST /v1/floors/{id}/plan", auth.ConfigWrite, a.uploadPlan},
+		{"PUT /v1/floors/{id}/plan/georef", auth.ConfigWrite, a.georefPlan},
+		{"GET /v1/floors/{id}/plan/image", auth.AggregatesRead, a.planImage},
+		{"POST /v1/floors/{id}/import", auth.ConfigWrite, a.importPlan},
 	}
 }
 
@@ -154,8 +167,8 @@ func filterSites(sites []store.Site, sc auth.Scope) []store.Site {
 func (a *API) record(r *http.Request, action, resource string, err error, details map[string]any) {
 	outcome := store.OutcomeOK
 	switch {
-	case errors.Is(err, store.ErrNotFound):
-		outcome = store.OutcomeDenied // not found or out of scope
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, errForbidden):
+		outcome = store.OutcomeDenied // not found, out of scope, or not allowed
 	case err != nil:
 		outcome = store.OutcomeError
 	}
@@ -174,6 +187,10 @@ func errorKind(err error) string {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return "not found or out of scope"
+	case errors.Is(err, errForbidden):
+		return "forbidden"
+	case errors.Is(err, errTooLarge):
+		return "too large"
 	case errors.Is(err, mapsvc.ErrInvalid):
 		return "invalid request"
 	case errors.Is(err, mapsvc.ErrConflict):
@@ -632,8 +649,11 @@ func timeRange(r *http.Request) (time.Time, time.Time, error) {
 	return from, to, nil
 }
 
-func decode(r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+func decode(r *http.Request, v any) error { return decodeLimit(r, v, 1<<20) }
+
+// decodeLimit decodes a JSON body of at most limit bytes, refusing unknown fields.
+func decodeLimit(r *http.Request, v any, limit int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("%w: %v", mapsvc.ErrInvalid, err)
@@ -642,9 +662,17 @@ func decode(r *http.Request, v any) error {
 }
 
 func respond(w http.ResponseWriter, v any, err error) {
+	var ve *mapsvc.ValidationError
+	var tm *mapsvc.TooManyWalls
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, v)
+	case errors.As(err, &ve): // REQ-016-6: every problem, so the editor can mark each one
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "problems": ve.Problems})
+	case errors.As(err, &tm): // REQ-016-5
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "count": tm.Count, "layers": tm.Layers})
+	case errors.Is(err, errTooLarge):
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
 	case errors.Is(err, mapsvc.ErrInvalid):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, mapsvc.ErrConflict):

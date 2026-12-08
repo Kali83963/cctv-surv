@@ -39,7 +39,7 @@ func qualityGrid(fl *store.Floor) geo.Grid {
 
 // floorQuality assesses a floor's cameras (REQ-015-6), from the cache when nothing changed.
 func (a *API) floorQuality(ctx context.Context, floorID string) (*floorQuality, error) {
-	ver, err := a.st.CameraConfigVersion(ctx)
+	ver, err := a.st.ConfigVersion(ctx)
 	if err != nil {
 		return nil, err
 	}

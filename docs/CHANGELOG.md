@@ -5,6 +5,46 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-08: M2.4 Floor-plan import, georeferencing and the floor editor (SPEC-016)
+
+#### Added
+- Hierarchy writes (REQ-016-1): `PUT /v1/sites/{id}` (scope `*`), `PUT /v1/buildings/{id}` and `PUT /v1/floors/{id}`.
+  - Ids match `^[a-z0-9-]{1,64}$`.
+  - Moving a building or floor to another parent is a 409.
+  - Audited as `site.upsert`, `building.upsert` and `floor.upsert`.
+- Plan images (REQ-016-2, REQ-016-9):
+  - `POST /v1/floors/{id}/plan` takes a raw PNG/JPEG of at most 20 MB and 10 000 px a side. The content is sniffed, SVG is refused, and EXIF, text and comment metadata are stripped (`floorplan.ReadImage`). Audited as `floor.plan`.
+  - Migration `0009_floor_plans.sql` stores the plan in `floor_plans` and adds `floors.version` and `floors.updated_at`.
+  - `GET /v1/floors/{id}/plan/image` serves it with an ETag (304) and `Cache-Control: private, max-age=300`.
+  - The floor response gains `plan` and `version`.
+- Georeferencing (REQ-016-3): `PUT /v1/floors/{id}/plan/georef`.
+  - A similarity needs 2+ points, an affine 3+.
+  - Returns per-point errors, RMS and leave-one-out RMS.
+  - `dry_run` stores nothing; a real save is audited as `floor.georef`.
+- Import (REQ-016-4, REQ-016-5): `POST /v1/floors/{id}/import?format=dxf|geojson` converts to floor metres and stores nothing.
+  - The pure-Go ASCII DXF reader handles LINE, LWPOLYLINE/POLYLINE with bulges, ARC, CIRCLE, and INSERT to depth 8, plus units.
+  - Cleaning drops short segments and merges collinear overlaps.
+  - More than 5000 walls is a 422 with counts per layer.
+  - `FuzzDXF` covers the reader.
+- Geometry document (REQ-016-6): `GET`/`PUT /v1/floors/{id}/geometry` with `{version, walls, zones}`.
+  - The save checks the version (409 when stale), validates every wall and zone (400 with `problems`), and stores walls, zones and walkable in one transaction.
+  - It then recomputes the floor's FOVs and returns warnings for cameras that are outside the floor or see nothing.
+  - Audited as `floor.geometry` with change counts.
+- Grid stability (REQ-016-7): a floor's grid cannot change once it has analytics data (409 naming the oldest and newest data).
+- Live reload (REQ-016-8): `ConfigVersion` covers floors. The analytics-aggregator polls it every 15 s and applies new zone definitions to open windows.
+- Floor editor `web/floor.html` (REQ-016-10), for admins:
+  - plan upload, and georeferencing with preview and a worst-point flag;
+  - DXF/GeoJSON import with a layer picker;
+  - wall drawing with snapping and 0°/90°, door cutting;
+  - zone drawing and editing;
+  - save with conflict and problem handling, then a FOV refresh;
+  - an unsaved-changes guard.
+- Main map (REQ-016-11): a **Floor plan** layer draws the georeferenced plan under the walls, and there is an **Edit floor** link for admins.
+
+#### Changed
+- The seed tool (REQ-016-12) writes floors, walls and zones through the same validation and transaction as the editor. The old `UpsertFloor`, `UpsertZone` and `RecomputeWalkable` store functions are gone.
+- `store.CameraConfigVersion` is renamed `ConfigVersion` (REQ-016-8).
+
 ### 2026-12-08: M2.3 Wall occlusion and detection quality (SPEC-015)
 
 #### Added

@@ -70,6 +70,15 @@ func TestRolePermissionMatrix(t *testing.T) {
 		"POST /v1/onvif/probe":              {"admin"},
 		"POST /v1/onvif/discover":           {"admin"},
 		"GET /v1/audit":                     {"admin"},
+		"PUT /v1/sites/{id}":                {"admin"},
+		"PUT /v1/buildings/{id}":            {"admin"},
+		"PUT /v1/floors/{id}":               {"admin"},
+		"GET /v1/floors/{id}/geometry":      all,
+		"PUT /v1/floors/{id}/geometry":      {"admin"},
+		"POST /v1/floors/{id}/plan":         {"admin"},
+		"PUT /v1/floors/{id}/plan/georef":   {"admin"},
+		"GET /v1/floors/{id}/plan/image":    all,
+		"POST /v1/floors/{id}/import":       {"admin"},
 	}
 	g := newGateway(t)
 	table := g.api.routeTable()

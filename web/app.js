@@ -44,6 +44,7 @@ const state = {
   heat: new Map(), heatMax: LIVE_MAX, heatTitle: '', heatUnit: '',
   zoneRows: [], view: null, cells: null, healthTimer: null,
   quality: null, qualityCells: null, // REQ-015-7: loaded when the layer is first shown
+  plan: null, // REQ-016-11: the floor's georeferenced plan image, once loaded
 };
 
 async function api(path) {
@@ -85,6 +86,8 @@ async function init() {
         : 'Your account has no sites or buildings assigned (cv_scope).');
     return;
   }
+  const want = new URLSearchParams(location.search).get('floor'); // e.g. back from the floor editor
+  if (want && [...sel.options].some((o) => o.value === want)) sel.value = want;
   await loadFloor(sel.value);
 }
 
@@ -94,6 +97,9 @@ async function loadFloor(id) {
   } catch (e) { status(`Could not load floor: ${e.message}`); return; }
   state.heat = new Map();
   state.quality = null; state.qualityCells = null;
+  loadPlan();
+  $('edit-floor').hidden = !CV.can('config:write'); // REQ-016-10; the gateway checks too
+  $('edit-floor').href = `floor.html?floor=${encodeURIComponent(id)}`;
   if ($('l-quality').checked) loadQuality();
   state.zoneRows = state.floor.zones.map((z) => ({ zone_id: z.zone_id || z.id, name: z.name, count: null, capacity: z.capacity }));
   state.cells = null;
@@ -102,6 +108,17 @@ async function loadFloor(id) {
   draw();
   clearInterval(state.healthTimer);
   state.healthTimer = setInterval(refreshHealth, HEALTH_REFRESH_MS);
+}
+
+// loadPlan loads the floor's plan image when it has been georeferenced. REQ-016-11
+function loadPlan() {
+  const f = state.floor, p = f.plan;
+  state.plan = null;
+  $('l-plan-wrap').hidden = !(p && p.transform);
+  if (!p || !p.transform) return;
+  const img = new Image();
+  img.onload = () => { if (state.floor === f) { state.plan = img; draw(); } };
+  img.src = `/v1/floors/${encodeURIComponent(f.id)}/plan/image?v=${encodeURIComponent(p.updated_at)}`;
 }
 
 // Refresh camera stream health only; geometry does not change while a floor is shown. REQ-009-5
@@ -123,7 +140,7 @@ function wireControls() {
   $('floor').onchange = (e) => loadFloor(e.target.value);
   $('mode-live').onclick = () => setMode('live');
   $('mode-hist').onclick = () => setMode('hist');
-  for (const id of ['l-fov', 'l-blind', 'l-zones']) $(id).onchange = draw;
+  for (const id of ['l-fov', 'l-blind', 'l-zones', 'l-plan']) $(id).onchange = draw;
   // The heatmap and detection quality both fill cells: one at a time.
   $('l-heat').onchange = () => { if ($('l-heat').checked) $('l-quality').checked = false; draw(); };
   $('l-quality').onchange = () => {
@@ -467,6 +484,16 @@ function draw() {
   tracePolys(ctx, f.walkable, v);
   ctx.fillStyle = '#f4f4f4';
   ctx.fill('evenodd');
+
+  // floor plan image (REQ-016-11): image pixels → floor metres (stored transform) → canvas
+  if (state.plan && $('l-plan').checked) {
+    const t = f.plan.transform;
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.transform(s * t[0], -s * t[3], s * t[1], -s * t[4], ox + s * (t[2] - f.origin_x), H - oy - s * (t[5] - f.origin_y));
+    ctx.drawImage(state.plan, 0, 0);
+    ctx.restore();
+  }
 
   // camera views (fill)
   if ($('l-fov').checked) {

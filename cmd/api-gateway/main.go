@@ -90,6 +90,7 @@ func main() {
 	}
 	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention,
 		detectorPx: detectorPx}
+	api.floors = mapsvc.NewFloors(st, api.svc)
 	// FOVs stored under older rules (before wall occlusion) are recomputed once. REQ-015-3
 	if n, err := api.svc.RecomputeStale(ctx); err != nil {
 		slog.Error("recompute FOVs", "err", err, "cameras_done", n)

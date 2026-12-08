@@ -64,6 +64,10 @@ func NewFloorAgg(def FloorDef, job string) *FloorAgg {
 	return &FloorAgg{def: def, job: job, windows: map[int64]map[string]obs{}, closedUpTo: math.MinInt64, watermarkMS: math.MinInt64, LatenessS: DefaultLatenessS}
 }
 
+// SetDef replaces the floor's grid and zones after an edit. Open windows keep their raw
+// observations, so every window closed from now on uses the new zones. REQ-016-8
+func (f *FloorAgg) SetDef(def FloorDef) { f.def = def }
+
 // Add ingests one batch. Each (camera, track) counts once per second, at its latest
 // observation, and only if that latest observation is owned (ADR-006). Keeping unowned
 // observations lets a later unowned frame cancel an earlier owned one, so a person whose

@@ -31,9 +31,10 @@ type fakeStore struct {
 	segs    []recording.Segment
 	storage *recording.Storage
 	stats   []recording.Stats
-	version int // bumped by every camera write (CameraConfigVersion)
+	version int // bumped by every camera write (ConfigVersion)
 	// coverZones are the zones GetCoverage reports (the fake has no PostGIS).
 	coverZones []store.ZoneCoverage
+	fl         *fakeFloors // SPEC-016 (fakefloors_test.go)
 }
 
 // fakeFOV is the camera's unoccluded footprint clipped to its range, as GeoJSON (the fake has
@@ -51,7 +52,7 @@ func fakeFOV(c store.Camera) json.RawMessage {
 	return b
 }
 
-func (f *fakeStore) CameraConfigVersion(context.Context) (string, error) {
+func (f *fakeStore) ConfigVersion(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return strconv.Itoa(f.version), nil
@@ -292,6 +293,7 @@ func newGateway(t *testing.T) *gw {
 		t.Fatal(err)
 	}
 	g.api = &API{st: g.st, svc: mapsvc.New(g.st), hub: newHub(), auth: au, retentionDays: 14}
+	g.api.floors = mapsvc.NewFloors(g.st, g.api.svc)
 	g.api.routes(g.mux)
 	return g
 }

@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Campus Vision: Floor editor</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <a href="./" class="back" id="back">← Map</a>
+    <h1>Floor editor</h1>
+    <label>Floor <select id="floor"></select></label>
+    <div class="seg" role="tablist" aria-label="Tool" id="tools">
+      <button data-tool="select" class="on" role="tab" aria-selected="true" title="Select, drag endpoints and vertices (Delete removes)">Select</button>
+      <button data-tool="wall" role="tab" aria-selected="false" title="Click, click: one wall; keeps going until Esc. Shift: 0°/90°">Wall</button>
+      <button data-tool="door" role="tab" aria-selected="false" title="Click a wall to cut a door gap">Door</button>
+      <button data-tool="zone" role="tab" aria-selected="false" title="Click vertices; click the first one or press Enter to close">Zone</button>
+      <button data-tool="georef" role="tab" aria-selected="false" title="Match plan pixels to floor metres">Georeference</button>
+    </div>
+    <button id="save" class="primary" disabled>Save</button>
+    <span id="status" class="muted" role="status"></span>
+    <span id="user" class="user"></span>
+  </header>
+
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <main>
+    <div class="mapwrap">
+      <canvas id="map" tabindex="0" aria-label="Floor geometry editor: walls, zones and cameras"></canvas>
+      <div class="hintrow">
+        <label id="door-opts" hidden>Door width <input type="number" id="door-w" value="0.9" min="0.3" max="10" step="0.05"> m</label>
+        <p id="hint" class="muted hint"></p>
+      </div>
+    </div>
+
+    <aside>
+      <section class="card">
+        <h2>Floor <span id="floor-meta" class="muted"></span></h2>
+        <div class="kv"><span>Walls</span><b id="n-walls">–</b></div>
+        <div class="kv"><span>Zones</span><b id="n-zones">–</b></div>
+        <div class="kv"><span>Version</span><b id="version">–</b></div>
+        <label class="row"><input type="checkbox" id="show-plan" checked> Show plan image</label>
+        <label class="row"><input type="checkbox" id="show-fov" checked> Show camera views</label>
+      </section>
+
+      <section class="card" id="sel-card" hidden>
+        <h2 id="sel-title">Selection</h2>
+        <div id="sel-body"></div>
+      </section>
+
+      <section class="card" id="problems-card" hidden>
+        <h2>Problems</h2>
+        <ul id="problems" class="problems"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Plan image</h2>
+        <p class="muted" id="plan-meta">No plan image.</p>
+        <label class="file">Upload PNG or JPEG <input type="file" id="plan-file" accept="image/png,image/jpeg"></label>
+      </section>
+
+      <section class="card" id="georef-card" hidden>
+        <h2>Georeference</h2>
+        <p class="muted">Click a point on the plan, then type its floor position in metres or press <b>Pick</b> and click it on the floor.</p>
+        <label>Transform
+          <select id="georef-kind">
+            <option value="similarity">Similarity (scale, rotation; 2+ points)</option>
+            <option value="affine">Affine (stretched scans; 3+ points)</option>
+          </select>
+        </label>
+        <table class="pts"><thead><tr><th>#</th><th>Plan px</th><th>Floor x, y (m)</th><th>Error</th><th></th></tr></thead>
+          <tbody id="georef-points"></tbody></table>
+        <div class="kv"><span>RMS error</span><b id="georef-rms">–</b></div>
+        <p class="muted" id="georef-msg"></p>
+        <label class="row"><input type="checkbox" id="georef-preview"> Preview on the floor</label>
+        <button id="georef-save" class="primary" disabled>Save georeference</button>
+      </section>
+
+      <section class="card">
+        <h2>Import walls and zones</h2>
+        <label>Units
+          <select id="imp-units">
+            <option value="">From the file</option>
+            <option value="mm">Millimetres</option><option value="cm">Centimetres</option>
+            <option value="m">Metres</option><option value="in">Inches</option><option value="ft">Feet</option>
+          </select>
+        </label>
+        <label class="file">DXF or GeoJSON <input type="file" id="imp-file" accept=".dxf,.geojson,.json"></label>
+        <div id="imp-result"></div>
+      </section>
+    </aside>
+  </main>
+  <script src="session.js"></script>
+  <script src="floor.js"></script>
+</body>
+</html>

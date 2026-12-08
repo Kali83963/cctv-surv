@@ -38,18 +38,18 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 
 ## M2: MVP for one pilot building, phase 1 🚧
 
-Branches `m2-auth` (merged, PR #2), `m2-recording` (merged, PR #3), `m2-coverage-quality`.
+Branches `m2-auth` (merged, PR #2), `m2-recording` (merged, PR #3), `m2-coverage-quality` (merged, PR #4), `m2-floor-plans`.
 
 | # | Task | Spec | Status |
 |---|---|---|---|
 | 2.1 | Keycloak (OIDC) sign-in, roles and site/building scope, audit log (ADR-017) | [SPEC-013](specs/SPEC-013-auth-rbac-audit.md) | ✅ verified 2026-12-08 |
 | 2.2 | Recording service: MediaMTX fMP4 segments, `recorder-index`, retention, per-camera policy (ADR-018) | [SPEC-014](specs/SPEC-014-recording-service.md) | ✅ verified 2026-12-08 |
 | 2.3 | Wall occlusion in the FOV, detection-quality layer, ownership by image detail (ADR-019) | [SPEC-015](specs/SPEC-015-occlusion-quality.md) | ✅ implemented 2026-12-08 |
+| 2.4 | Floor-plan import (PNG/JPEG, GeoJSON, DXF), georeferencing, floor editor (ADR-020) | [SPEC-016](specs/SPEC-016-floor-plans.md) | ✅ implemented 2026-12-08 |
 
 Remaining M2 work:
 
 - React + MapLibre + deck.gl UI (replaces the prototype UI, ADR-005)
-- Floor-plan upload and georeferencing (DXF/GeoJSON/PNG)
 - Split api-gateway into map-service / camera-registry / heatmap-service (ADR-003)
 - Helm charts, k3s edge bundle
 

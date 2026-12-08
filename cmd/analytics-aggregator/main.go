@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -71,6 +72,22 @@ type aggregator struct {
 	aggs   map[string]*aggregate.FloorAgg
 	late   atomic.Int64
 	closed atomic.Int64
+	// reload is set when the configuration version changes (REQ-016-8); the consumer goroutine,
+	// which owns defs and aggs, applies it before its next message.
+	reload atomic.Bool
+}
+
+// refresh drops cached floor definitions and gives open aggregations their floor's new grid and
+// zones. It runs on the consumer goroutine. REQ-016-8
+func (a *aggregator) refresh(ctx context.Context) {
+	a.defs = map[string]aggregate.FloorDef{}
+	for key, agg := range a.aggs {
+		floorID, _, _ := strings.Cut(key, "|")
+		if d, ok := a.floorDef(ctx, floorID); ok {
+			agg.SetDef(d)
+		}
+	}
+	slog.Info("configuration changed: floors reloaded", "open_aggregations", len(a.aggs))
 }
 
 func (a *aggregator) floorDef(ctx context.Context, floorID string) (aggregate.FloorDef, bool) {
@@ -114,6 +131,9 @@ func (a *aggregator) emit(closed []aggregate.Closed, cellM float64) {
 }
 
 func (a *aggregator) handle(ctx context.Context, msg jetstream.Msg) {
+	if a.reload.Swap(false) {
+		a.refresh(ctx)
+	}
 	if events.IsControl(msg.Subject()) {
 		// REQ-007-3: decode by Content-Type header; no header means legacy JSON.
 		c, err := events.DecodeControl(msg.Headers().Get(events.HeaderContentType), msg.Data())
@@ -203,6 +223,13 @@ func main() {
 	defer flush.Stop()
 	report := time.NewTicker(30 * time.Second)
 	defer report.Stop()
+	// REQ-016-8: floor and zone edits reach the aggregation within 15 s.
+	version, err := st.ConfigVersion(ctx)
+	if err != nil {
+		slog.Warn("config version", "err", err)
+	}
+	poll := time.NewTicker(15 * time.Second)
+	defer poll.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -211,6 +238,11 @@ func main() {
 			return
 		case <-flush.C:
 			a.w.flush(ctx)
+		case <-poll.C:
+			if v, err := st.ConfigVersion(ctx); err == nil && v != version {
+				version = v
+				a.reload.Store(true)
+			}
 		case <-report.C:
 			slog.Info("aggregator", "windows_closed", a.closed.Load(), "late_dropped", a.late.Load())
 		}

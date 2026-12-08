@@ -16,12 +16,14 @@
     </div>
     <fieldset class="layers">
       <legend class="sr">Layers</legend>
+      <label id="l-plan-wrap" hidden><input type="checkbox" id="l-plan" checked> Floor plan</label>
       <label><input type="checkbox" id="l-heat" checked> Heatmap</label>
       <label><input type="checkbox" id="l-quality"> Detection quality</label>
       <label><input type="checkbox" id="l-fov" checked> Camera views</label>
       <label><input type="checkbox" id="l-blind" checked> Blind spots</label>
       <label><input type="checkbox" id="l-zones" checked> Zones</label>
     </fieldset>
+    <a id="edit-floor" class="back" href="floor.html" hidden title="Floor plan, walls and zones">Edit floor</a>
     <span id="status" class="muted"></span>
     <span id="user" class="user"></span>
   </header>

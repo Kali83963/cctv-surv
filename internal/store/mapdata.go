@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -51,6 +50,8 @@ type Floor struct {
 	Walkable   json.RawMessage `json:"walkable"`
 	Zones      []Zone          `json:"zones"`
 	Cameras    []Camera        `json:"cameras"`
+	Version    int             `json:"version"` // geometry version (REQ-016-6)
+	Plan       *PlanMeta       `json:"plan"`    // raster plan, or null (REQ-016-9)
 }
 
 // Grid returns the floor's analytics grid.
@@ -129,58 +130,6 @@ func (s *Store) UpsertSite(ctx context.Context, id, name, tz string) error {
 func (s *Store) UpsertBuilding(ctx context.Context, id, siteID, name string) error {
 	_, err := s.Pool.Exec(ctx, `INSERT INTO buildings(id,site_id,name) VALUES ($1,$2,$3)
 		ON CONFLICT (id) DO UPDATE SET site_id=EXCLUDED.site_id, name=EXCLUDED.name`, id, siteID, name)
-	return err
-}
-
-// FloorInput is used to create a floor.
-type FloorInput struct {
-	ID, BuildingID, Name              string
-	Level                             int
-	OriginX, OriginY, WidthM, HeightM float64
-	CellM                             float64
-	Walls                             [][2][2]float64
-}
-
-// WallsWKT renders wall segments as a MULTILINESTRING.
-func WallsWKT(walls [][2][2]float64) string {
-	if len(walls) == 0 {
-		return "MULTILINESTRING EMPTY"
-	}
-	parts := make([]string, len(walls))
-	for i, w := range walls {
-		parts[i] = fmt.Sprintf("(%g %g,%g %g)", w[0][0], w[0][1], w[1][0], w[1][1])
-	}
-	return "MULTILINESTRING(" + strings.Join(parts, ",") + ")"
-}
-
-// UpsertFloor inserts or updates a floor.
-func (s *Store) UpsertFloor(ctx context.Context, f FloorInput) error {
-	if f.CellM <= 0 {
-		f.CellM = 0.5
-	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO floors(id,building_id,name,level,origin_x,origin_y,width_m,height_m,cell_m,bounds,walls)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
-			ST_MakeEnvelope($5::float8, $6::float8, $5::float8+$7::float8, $6::float8+$8::float8, 0), ST_GeomFromText($10::text, 0))
-		ON CONFLICT (id) DO UPDATE SET building_id=EXCLUDED.building_id, name=EXCLUDED.name, level=EXCLUDED.level,
-		  origin_x=EXCLUDED.origin_x, origin_y=EXCLUDED.origin_y, width_m=EXCLUDED.width_m, height_m=EXCLUDED.height_m,
-		  cell_m=EXCLUDED.cell_m, bounds=EXCLUDED.bounds, walls=EXCLUDED.walls`,
-		f.ID, f.BuildingID, f.Name, f.Level, f.OriginX, f.OriginY, f.WidthM, f.HeightM, f.CellM, WallsWKT(f.Walls))
-	return err
-}
-
-// UpsertZone inserts or updates a zone.
-func (s *Store) UpsertZone(ctx context.Context, id, floorID, name, kind string, capacity int, poly geo.Polygon) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO zones(id,floor_id,name,kind,capacity,geom) VALUES ($1,$2,$3,$4,$5,ST_GeomFromText($6,0))
-		ON CONFLICT (id) DO UPDATE SET floor_id=EXCLUDED.floor_id, name=EXCLUDED.name, kind=EXCLUDED.kind,
-		  capacity=EXCLUDED.capacity, geom=EXCLUDED.geom`, id, floorID, name, kind, capacity, poly.WKT())
-	return err
-}
-
-// RecomputeWalkable sets walkable = union of the floor's zones (REQ-003-1).
-func (s *Store) RecomputeWalkable(ctx context.Context, floorID string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE floors SET walkable =
-		(SELECT ST_Multi(ST_CollectionExtract(ST_UnaryUnion(ST_Collect(geom)),3)) FROM zones WHERE floor_id=$1)
-		WHERE id=$1`, floorID)
 	return err
 }
 
@@ -331,11 +280,14 @@ func (s *Store) StaleFOVCameras(ctx context.Context) ([]string, error) {
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// CameraConfigVersion fingerprints the camera configuration: it changes whenever a camera is
-// added, removed or updated. The vision-worker polls it to reload. REQ-012-5
-func (s *Store) CameraConfigVersion(ctx context.Context) (string, error) {
+// ConfigVersion fingerprints the configuration the services run on: it changes whenever a camera
+// is added, removed or updated, or a floor's grid, walls or zones change. The vision-worker and
+// the analytics-aggregator poll it to reload. REQ-012-5, REQ-016-8
+func (s *Store) ConfigVersion(ctx context.Context) (string, error) {
 	var v string
-	err := s.Pool.QueryRow(ctx, `SELECT count(*)::text || '/' || COALESCE(max(updated_at)::text, '') FROM cameras`).Scan(&v)
+	err := s.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM cameras)::text || '/' ||
+		COALESCE((SELECT max(updated_at) FROM cameras)::text, '') || '/' ||
+		(SELECT count(*) FROM floors)::text || '/' || COALESCE((SELECT max(updated_at) FROM floors)::text, '')`).Scan(&v)
 	return v, err
 }
 
@@ -389,9 +341,9 @@ func (s *Store) ListFloorIDs(ctx context.Context) ([]string, error) {
 func (s *Store) GetFloor(ctx context.Context, id string) (*Floor, error) {
 	var f Floor
 	err := s.Pool.QueryRow(ctx, `SELECT f.id, f.building_id, b.site_id, f.name, f.level, f.origin_x, f.origin_y,
-			f.width_m, f.height_m, f.cell_m, COALESCE(ST_AsGeoJSON(f.walls),'null'), COALESCE(ST_AsGeoJSON(f.walkable),'null')
+			f.width_m, f.height_m, f.cell_m, COALESCE(ST_AsGeoJSON(f.walls),'null'), COALESCE(ST_AsGeoJSON(f.walkable),'null'), f.version
 		FROM floors f JOIN buildings b ON b.id = f.building_id WHERE f.id=$1`, id).
-		Scan(&f.ID, &f.BuildingID, &f.SiteID, &f.Name, &f.Level, &f.OriginX, &f.OriginY, &f.WidthM, &f.HeightM, &f.CellM, &f.Walls, &f.Walkable)
+		Scan(&f.ID, &f.BuildingID, &f.SiteID, &f.Name, &f.Level, &f.OriginX, &f.OriginY, &f.WidthM, &f.HeightM, &f.CellM, &f.Walls, &f.Walkable, &f.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -402,6 +354,9 @@ func (s *Store) GetFloor(ctx context.Context, id string) (*Floor, error) {
 		return nil, err
 	}
 	if f.Cameras, err = s.ListCameras(ctx, id); err != nil {
+		return nil, err
+	}
+	if f.Plan, err = s.GetPlanMeta(ctx, id); err != nil {
 		return nil, err
 	}
 	return &f, nil

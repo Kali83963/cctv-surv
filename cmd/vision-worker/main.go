@@ -158,7 +158,7 @@ func main() {
 		}()
 	}
 	// Each generation runs the floors as loaded; a camera change ends it and starts the next.
-	version, err := st.CameraConfigVersion(ctx)
+	version, err := st.ConfigVersion(ctx)
 	if err != nil {
 		slog.Warn("camera configuration version", "err", err)
 	}
@@ -201,7 +201,7 @@ func waitForConfigChange(ctx context.Context, st *store.Store, o options, versio
 			return version, nil, nil
 		case <-t.C:
 		}
-		v, err := st.CameraConfigVersion(ctx)
+		v, err := st.ConfigVersion(ctx)
 		if err != nil || v == version {
 			continue
 		}
