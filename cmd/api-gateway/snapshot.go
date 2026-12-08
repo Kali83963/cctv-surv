@@ -95,50 +95,60 @@ func syntheticSnapshot(fl *store.Floor, pose geo.CameraPose) ([]byte, error) {
 }
 
 // REQ-012-1: GET /v1/cameras/{id}/snapshot. Snapshots are never stored or logged.
+// REQ-013-7: a snapshot is video; it is served only after its audit record is written (fail closed).
 func (a *API) snapshot(w http.ResponseWriter, r *http.Request) {
-	cam, err := a.st.GetCamera(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	snap, synthetic, err := a.takeSnapshot(r, id)
 	if err != nil {
-		respond(w, nil, err)
-		return
-	}
-	var snap *snapshot
-	switch {
-	case cam.Simulated && cam.Pose != nil:
-		fl, err := a.st.GetFloor(r.Context(), cam.FloorID)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		pose := *cam.Pose
-		pose.ImageW, pose.ImageH = cam.ImageW, cam.ImageH
-		data, err := syntheticSnapshot(fl, pose)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		snap = &snapshot{jpeg: data, sourceSize: fmt.Sprintf("%dx%d", cam.ImageW, cam.ImageH), capturedAt: time.Now().UTC().Format(time.RFC3339Nano)}
-		w.Header().Set("X-Synthetic", "true")
-	case cam.Simulated || cam.StreamURL == "":
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "camera has no stream (or is simulated without a pose)"})
-		return
-	case a.snap == nil:
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "snapshots need NATS"})
-		return
-	default:
-		snap, err = fetchSnapshot(r.Context(), a.snap, cam.ID, cam.ImageW, cam.ImageH)
+		a.record(r, "video.snapshot", "camera:"+id, err, nil)
 		var se *snapshotError
 		if errors.As(err, &se) {
 			writeJSON(w, se.status, map[string]string{"error": se.msg})
 			return
 		}
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
+		respond(w, nil, err)
+		return
+	}
+	if aerr := a.auth.Record(r.Context(), r, principal(r), "video.snapshot", "camera:"+id, store.OutcomeOK,
+		map[string]any{"synthetic": synthetic, "source_size": snap.sourceSize}); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audit log unavailable: snapshot withheld"})
+		return
+	}
+	if synthetic {
+		w.Header().Set("X-Synthetic", "true")
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Source-Size", snap.sourceSize)
 	w.Header().Set("X-Captured-At", snap.capturedAt)
 	_, _ = w.Write(snap.jpeg)
+}
+
+// takeSnapshot returns a frame of a camera within the caller's scope.
+func (a *API) takeSnapshot(r *http.Request, id string) (*snapshot, bool, error) {
+	cam, err := a.cameraInScope(r, id)
+	if err != nil {
+		return nil, false, err
+	}
+	switch {
+	case cam.Simulated && cam.Pose != nil:
+		fl, err := a.st.GetFloor(r.Context(), cam.FloorID)
+		if err != nil {
+			return nil, false, err
+		}
+		pose := *cam.Pose
+		pose.ImageW, pose.ImageH = cam.ImageW, cam.ImageH
+		data, err := syntheticSnapshot(fl, pose)
+		if err != nil {
+			return nil, false, err
+		}
+		return &snapshot{jpeg: data, sourceSize: fmt.Sprintf("%dx%d", cam.ImageW, cam.ImageH),
+			capturedAt: time.Now().UTC().Format(time.RFC3339Nano)}, true, nil
+	case cam.Simulated || cam.StreamURL == "":
+		return nil, false, &snapshotError{http.StatusConflict, "camera has no stream (or is simulated without a pose)"}
+	case a.snap == nil:
+		return nil, false, &snapshotError{http.StatusServiceUnavailable, "snapshots need NATS"}
+	}
+	snap, err := fetchSnapshot(r.Context(), a.snap, cam.ID, cam.ImageW, cam.ImageH)
+	return snap, false, err
 }

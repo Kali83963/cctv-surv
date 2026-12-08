@@ -25,7 +25,7 @@ const S = {
 };
 
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const r = await CV.fetch(path, opts); // signs in again on 401 (REQ-013-9)
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
     throw new Error(body.error || `${r.status} ${r.statusText}`);
@@ -58,6 +58,12 @@ function invert(h) {
 // ---------- bootstrap ----------
 async function init() {
   wire();
+  try { await CV.whoami($('user')); } catch (e) { status(e.message); return; }
+  if (!CV.can('config:write')) { // REQ-013-9
+    status('The calibration studio needs the admin role.');
+    $('save').hidden = true;
+    return;
+  }
   const id = new URLSearchParams(location.search).get('camera');
   if (!id) { status('No camera given: open the studio from the camera list on the map.'); return; }
   try {

@@ -36,11 +36,18 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 | 1.5 | Benchmark on real cameras and a GPU node. **Needs hardware** | [SPEC-011](specs/SPEC-011-benchmark.md) | ⏸ |
 | 1.6 | Calibration studio UI | [SPEC-012](specs/SPEC-012-calibration-studio.md) | ✅ verified 2026-12-07 |
 
-## M2: MVP for one pilot building, phase 1 ⬜
+## M2: MVP for one pilot building, phase 1 🚧
+
+Branch `m2-auth`.
+
+| # | Task | Spec | Status |
+|---|---|---|---|
+| 2.1 | Keycloak (OIDC) sign-in, roles and site/building scope, audit log (ADR-017) | [SPEC-013](specs/SPEC-013-auth-rbac-audit.md) | ✅ implemented 2026-12-08 (browser sign-in run pending) |
+
+Remaining M2 work:
 
 - Recording service: MediaMTX fMP4 segments + `recorder-index` + retention (plan §6.4)
 - Wall occlusion in FOV, pixels-per-metre quality layer
-- Keycloak auth + RBAC, audit log
 - React + MapLibre + deck.gl UI (replaces the prototype UI, ADR-005)
 - Floor-plan upload and georeferencing (DXF/GeoJSON/PNG)
 - Split api-gateway into map-service / camera-registry / heatmap-service (ADR-003)

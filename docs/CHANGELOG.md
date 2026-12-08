@@ -5,6 +5,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-08: M2.1 Sign-in, roles, scope and audit log (SPEC-013)
+
+#### Added
+- `internal/auth` (ADR-017):
+  - OIDC sign-in held by the gateway (REQ-013-2):
+    - `/auth/login` uses the authorization code with PKCE S256, a state and a nonce, kept in a sealed, short-lived cookie.
+    - `/auth/callback` verifies the ID token and its nonce.
+    - `/auth/logout` is POST, same-origin only, and ends the session at the provider too.
+    - Sessions live in Postgres: the database stores only the cookie's SHA-256, and the refresh and ID tokens are sealed with AES-256-GCM, bound to the cookie.
+    - The access token is refreshed when it expires; roles and scope are re-read each time.
+    - Sessions end after 30 min idle or 12 h in total.
+  - Bearer JWTs for API clients (REQ-013-3): RS256 or ES256 only, issuer, audience `campus-vision`, expiry with 60 s skew. Keycloak ID and refresh tokens are refused as bearer tokens.
+  - Permissions `aggregates:read`, `live:read`, `video:view`, `config:write` and `audit:read`, mapped from the roles viewer, operator, security and admin (REQ-013-4). Scope comes from the `cv_scope` claim (REQ-013-5).
+  - `Guard`: 401 with a `login_url`; 403 naming the missing permission; Origin/Referer CSRF check on cookie-authenticated state changes (REQ-013-6).
+  - `AUTH_MODE=off` for tests and tools, with a warning every 10 minutes (REQ-013-8).
+  - `authtest`: an in-process OIDC provider for tests.
+- api-gateway (REQ-013-4, REQ-013-5):
+  - A single route table gives each `/v1` route one permission.
+  - `GET /v1/me` and `GET /v1/audit`.
+  - Out-of-scope floors, cameras and jobs answer 404, and lists are filtered. Moving a camera needs scope over both floors.
+- Audit log, migration `0006_auth_audit.sql` (REQ-013-7):
+  - `audit_log` is a hypertable with an append-only trigger. Retention comes from `AUDIT_RETENTION_DAYS` (default 365) and drops whole chunks.
+  - It records snapshots, camera, calibration and ROI changes, ONVIF probe and discovery, sign-in, sign-out, failed sign-in, and refused requests.
+  - A snapshot is withheld (503) if its audit record cannot be written.
+  - The migration also adds `auth_sessions`.
+- Compose:
+  - Keycloak 26.4 (`start-dev`) on :8081.
+  - Realm `deploy/keycloak/campusvision-realm.json`: the `campus-vision` client with an audience mapper and a `cv_scope` mapper; `cv_scope` is an admin-only user-profile attribute; dev users for each role plus a scoped user; a service account (REQ-013-8).
+- UI (REQ-013-9):
+  - `web/session.js`: sign in again on 401; the header shows the name and roles, with a Sign out button.
+  - Live mode is hidden without `live:read`, and Calibrate links and the studio without `config:write`.
+- Tests:
+  - `TestLoginCallbackCreatesSession`, `TestStateAndNonceChecked`, `TestReturnToMustBeRelative`, `TestSessionExpiry`, `TestRefreshRereadsRoles`, `TestLogout`
+  - `TestBearerValidation`, `TestPermissionsAndScope`, `TestUnauthenticatedGets401`, `TestGuardPermission`, `TestCSRFOriginCheck`, `TestModeOff`, `TestOIDCConfigRequired`, `TestNoSecretsInLogs`
+  - `TestEveryRouteHasPermission`, `TestRolePermissionMatrix`, `TestOutOfScopeIs404`, `TestListsFiltered`, `TestSnapshotFailsClosedWithoutAudit`, `TestConfigChangesAudited`
+  - `-tags integration`: `TestAuditAppendOnly`, `TestSessionStore`
+
+#### Changed
+- `secrets.Box` gains `SealBytes`/`OpenBytes`. `CV_SECRET_KEY` is now also required for `AUTH_MODE=oidc`.
+- Compose: the shared app environment moved to a top-level `x-appenv` anchor.
+- README: new section "Sign-in, roles and audit log". The API table now notes the permissions.
+
+#### Verified
+- Docker: gofmt and vet are clean, and `go test ./...` passes. The `-tags integration` store tests pass against the compose Postgres.
+- Live stack, without signing in:
+  - Keycloak imports the realm.
+  - The gateway discovers the provider through `keycloak:8080` while keeping the public issuer.
+  - `/v1/sites` answers 401 with `login_url`.
+  - `/auth/login` redirects to Keycloak with PKCE S256, state and nonce.
+- **Pending:** a browser sign-in with each dev user (REQ-013-2 and REQ-013-9 integration).
+
 ### 2026-12-07: M1.1 Protobuf event contracts (SPEC-007)
 
 #### Added

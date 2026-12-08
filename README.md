@@ -22,9 +22,9 @@ The camera simulator stands in for real cameras and GPU inference (ADR-004). Eve
 Requirements: Docker, Go 1.26+.
 
 ```bash
-docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222, MediaMTX relay :8554/:9997
+docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222, MediaMTX relay :8554/:9997, Keycloak :8081
 go run ./tools/seed                        # migrations + demo campus (1 floor, 5 zones, 6 cameras)
-go run ./cmd/api-gateway                   # http://localhost:8080
+AUTH_MODE=off go run ./cmd/api-gateway     # http://localhost:8080 with sign-in OFF (see "Sign-in" below)
 go run ./cmd/analytics-aggregator
 go run ./cmd/vision-worker                 # live, simulated
 ```
@@ -42,6 +42,59 @@ go run ./cmd/vision-worker -replay-from 2026-12-07T08:00:00Z -replay-to 2026-12-
 ```
 
 Tests: `go test ./...`. This includes the counting-accuracy gate, REQ-004-7.
+
+## Sign-in, roles and audit log (SPEC-013)
+
+The gateway signs browsers in through Keycloak (OIDC) and keeps the tokens itself; the browser holds only an HttpOnly session cookie. Every `/v1` route requires a role:
+
+| Role | Can |
+|---|---|
+| `viewer` | maps, coverage, heatmaps, time series, jobs |
+| `operator` | + the live stream |
+| `security` | + camera snapshots (video) |
+| `admin` | + cameras, credentials, calibration, ROI, ONVIF, the audit log |
+
+Users are limited to the sites or buildings in their `cv_scope` attribute (`*`, `site:<id>`, `building:<id>`). Anything outside it answers 404.
+
+**Dev Keycloak** (compose, `http://localhost:8081`, realm `campusvision`). These accounts and secrets are **public development values**, defined in [deploy/keycloak/campusvision-realm.json](deploy/keycloak/campusvision-realm.json). Never use them outside a dev machine.
+
+| User | Password | Role | Scope |
+|---|---|---|---|
+| `viewer` | `viewer-dev` | viewer | `*` |
+| `operator` | `operator-dev` | operator | `*` |
+| `security` | `security-dev` | security | `*` |
+| `admin` | `admin-dev` | admin | `*` |
+| `viewer-science` | `viewer-science-dev` | viewer | `building:science` (sees nothing in the demo) |
+
+Other dev values:
+- Keycloak's admin console: `admin` / `admin-dev`.
+- The `campus-vision` client secret: `cv-dev-client-secret`.
+
+Roles and scope are changed in the admin console (Clients → campus-vision → Roles; Users → Attributes). A change takes effect at the user's next token refresh, at most 5 minutes later.
+
+**Scripts and curl** use a bearer token. The client's service account has the `viewer` role:
+
+```bash
+TOKEN=$(curl -s -u campus-vision:cv-dev-client-secret -d grant_type=client_credentials   http://localhost:8081/realms/campusvision/protocol/openid-connect/token | jq -r .access_token)
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/v1/sites
+```
+
+The `curl` examples below call admin routes. Either give the service account the `admin` role in the console and send `-H "Authorization: Bearer $TOKEN"`, or run a local gateway with `AUTH_MODE=off`.
+
+**Configuration** (api-gateway):
+- `AUTH_MODE=oidc` (the default) needs `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `PUBLIC_URL`, and `CV_SECRET_KEY`, which seals the session tokens. Without them the gateway refuses to start.
+- `OIDC_DISCOVERY_URL` is optional: the gateway uses it when it reaches the provider by another name than browsers do.
+- `AUTH_MODE=off` is for tests and tools only. Everyone becomes `dev-anonymous` with every role, and the gateway logs a warning every 10 minutes.
+- `AUDIT_RETENTION_DAYS` defaults to 365.
+
+**Audit log** (`GET /v1/audit?from&to&actor&action&limit`, admin with scope `*`). It records:
+- every snapshot (`video.snapshot`)
+- every camera change, calibration and ROI (`camera.*`)
+- every ONVIF probe and discovery (`onvif.*`)
+- every sign-in, sign-out and failed sign-in (`auth.*`)
+- every refused request (`access.denied`)
+
+The log is append-only: a database trigger refuses UPDATE and DELETE.
 
 ## Real cameras through the relay (M1, SPEC-009)
 
@@ -158,8 +211,14 @@ docker run --rm --network campusvision_default natsio/nats-box nats -s nats://na
 
 ## API
 
+Every `/v1` route needs a signed-in user with the permission shown (SPEC-013). `/healthz` and `/auth/*` are public.
+
 | Method | Path | Spec |
 |---|---|---|
+| GET | `/v1/me`: the caller's name, roles, permissions and scope | REQ-013-4 |
+| GET | `/v1/audit?from&to&actor&action&limit` (admin) | REQ-013-7 |
+| GET | `/v1/cameras/{id}/snapshot` (security, admin; audited) | REQ-012-1 |
+| PUT | `/v1/cameras/{id}/roi` (admin) | REQ-012-3 |
 | GET | `/v1/sites` | REQ-003-2 |
 | GET | `/v1/floors/{id}` (cameras include `health`, REQ-009-5) | REQ-003-3 |
 | GET | `/v1/cameras/{id}` | REQ-009-5 |

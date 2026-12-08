@@ -1,0 +1,238 @@
+{
+  "realm": "campusvision",
+  "enabled": true,
+  "displayName": "Campus Vision (development)",
+  "sslRequired": "none",
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 43200,
+  "bruteForceProtected": true,
+  "components": {
+    "org.keycloak.userprofile.UserProfileProvider": [
+      {
+        "providerId": "declarative-user-profile",
+        "subComponents": {},
+        "config": {
+          "kc.user.profile.config": [
+            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"cv_scope\",\"displayName\":\"Campus Vision scope (*, site:<id>, building:<id>)\",\"permissions\":{\"view\":[\"admin\"],\"edit\":[\"admin\"]},\"multivalued\":true}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
+          ]
+        }
+      }
+    ]
+  },
+  "roles": {
+    "client": {
+      "campus-vision": [
+        {
+          "name": "viewer",
+          "description": "Aggregates only: maps, coverage, heatmaps, time series"
+        },
+        {
+          "name": "operator",
+          "description": "Viewer plus the live occupancy stream"
+        },
+        {
+          "name": "security",
+          "description": "Operator plus camera snapshots (video)"
+        },
+        {
+          "name": "admin",
+          "description": "Everything: camera configuration, calibration, ONVIF, audit log"
+        }
+      ]
+    }
+  },
+  "clients": [
+    {
+      "clientId": "campus-vision",
+      "name": "Campus Vision gateway",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "cv-dev-client-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "redirectUris": [
+        "http://localhost:8080/auth/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8080/"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience campus-vision",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "campus-vision",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "cv_scope",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "cv_scope",
+            "claim.name": "cv_scope",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "viewer",
+      "enabled": true,
+      "email": "viewer@campus.test",
+      "emailVerified": true,
+      "firstName": "Vera",
+      "lastName": "(dev)",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "viewer-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "viewer"
+        ]
+      }
+    },
+    {
+      "username": "operator",
+      "enabled": true,
+      "email": "operator@campus.test",
+      "emailVerified": true,
+      "firstName": "Omar",
+      "lastName": "(dev)",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "operator-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "operator"
+        ]
+      }
+    },
+    {
+      "username": "security",
+      "enabled": true,
+      "email": "security@campus.test",
+      "emailVerified": true,
+      "firstName": "Sam",
+      "lastName": "(dev)",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "security-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "security"
+        ]
+      }
+    },
+    {
+      "username": "admin",
+      "enabled": true,
+      "email": "admin@campus.test",
+      "emailVerified": true,
+      "firstName": "Ada",
+      "lastName": "(dev)",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "admin"
+        ]
+      }
+    },
+    {
+      "username": "viewer-science",
+      "enabled": true,
+      "email": "viewer-science@campus.test",
+      "emailVerified": true,
+      "firstName": "Sci",
+      "lastName": "(dev)",
+      "attributes": {
+        "cv_scope": [
+          "building:science"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "viewer-science-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "viewer"
+        ]
+      }
+    },
+    {
+      "username": "service-account-campus-vision",
+      "enabled": true,
+      "serviceAccountClientId": "campus-vision",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ]
+      },
+      "clientRoles": {
+        "campus-vision": [
+          "viewer"
+        ]
+      }
+    }
+  ]
+}
