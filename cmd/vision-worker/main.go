@@ -31,6 +31,7 @@ import (
 	"campusvision/internal/bus"
 	"campusvision/internal/config"
 	"campusvision/internal/events"
+	"campusvision/internal/geo"
 	"campusvision/internal/infer"
 	"campusvision/internal/pipeline"
 	"campusvision/internal/sim"
@@ -50,6 +51,8 @@ type options struct {
 	// realDetect: an inference server is configured, so real cameras with a stream run the
 	// detector (SPEC-010) and own grid cells.
 	realDetect bool
+	// detectorInputPx ranks cameras for ownership by image detail (REQ-015-10).
+	detectorInputPx int
 }
 
 func main() {
@@ -70,6 +73,9 @@ func main() {
 	var err error
 	if o.format, err = events.ParseFormat(format); err != nil {
 		fatal("bad -event-format", err)
+	}
+	if o.detectorInputPx, err = config.DetectorInputPx(); err != nil {
+		fatal("config", err)
 	}
 	if o.tz, err = time.LoadLocation(tzName); err != nil {
 		fatal("bad -tz", err)
@@ -243,7 +249,11 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 		if err != nil {
 			return nil, nil, fmt.Errorf("floor %s: %w", id, err)
 		}
-		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, Grid: fl.Grid()}
+		walls, err := geo.WallsFromGeoJSON(fl.Walls)
+		if err != nil {
+			return nil, nil, fmt.Errorf("floor %s walls: %w", id, err)
+		}
+		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, Grid: fl.Grid(), Walls: walls, DetectorInputPx: o.detectorInputPx}
 		for _, z := range fl.Zones {
 			spec.Zones = append(spec.Zones, pipeline.ZoneSpec{ID: z.ID, Name: z.Name, Kind: z.Kind, Capacity: z.Capacity, Poly: z.Polygon()})
 		}

@@ -196,34 +196,46 @@ type CameraRow struct {
 	Simulated                                           bool
 }
 
-// fovClipSQL clips a raw FOV (WKT param $fov) to the range disc around (x,y) and the floor bounds.
+// FOVVersion is the version of the rules stored FOVs are computed with (REQ-015-3): 2 adds
+// wall occlusion.
+const FOVVersion = 2
+
+// fovClipSQL clips a raw FOV (WKT param %[1]s) to the visibility polygon (WKT %[5]s, empty when the
+// floor has no walls), the range disc around (x,y) and the floor bounds. REQ-003-4, REQ-015-2
 const fovClipSQL = `CASE WHEN %[1]s::text = '' THEN NULL ELSE
-	ST_Multi(ST_CollectionExtract(ST_Intersection(
+	ST_Multi(ST_CollectionExtract(ST_Intersection(ST_Intersection(
 		ST_MakeValid(ST_GeomFromText(%[1]s::text, 0)),
+		COALESCE(ST_MakeValid(ST_GeomFromText(NULLIF(%[5]s::text, ''), 0)), ST_MakeValid(ST_GeomFromText(%[1]s::text, 0)))),
 		ST_Intersection(ST_Buffer(ST_MakePoint(%[2]s::float8, %[3]s::float8), %[4]s::float8, 16), f.bounds)), 3)) END`
 
+// RawFOV is a camera's unclipped FOV and its visibility polygon, as WKT (empty for none).
+type RawFOV struct {
+	FOV        string
+	Visibility string
+}
+
 // UpsertCamera writes a camera; the FOV is clipped in PostGIS (REQ-003-4).
-func (s *Store) UpsertCamera(ctx context.Context, c CameraRow, fovWKT string) error {
+func (s *Store) UpsertCamera(ctx context.Context, c CameraRow, fov RawFOV) error {
 	var pose []byte
 	if c.Pose != nil {
 		pose, _ = json.Marshal(c.Pose)
 	}
 	q := `INSERT INTO cameras(id,site_id,floor_id,name,vendor,model,stream_url,analytics_fps,pos_x,pos_y,pose,homography,
-			image_w,image_h,max_range_m,simulated,fov,updated_at)
+			image_w,image_h,max_range_m,simulated,fov,fov_version,updated_at)
 		SELECT $1::text, COALESCE(NULLIF($2::text,''), b.site_id), $3::text, $4::text, $5::text, $6::text, $7::text,
 		       $8::real, $9::float8, $10::float8, $11::jsonb, $12::float8[], $13::int, $14::int, $15::float8, $16::bool,` +
-		fmt.Sprintf(fovClipSQL, "$17", "$9", "$10", "$15") + `, now()
+		fmt.Sprintf(fovClipSQL, "$17", "$9", "$10", "$15", "$18") + `, ` + fmt.Sprint(FOVVersion) + `, now()
 		FROM floors f JOIN buildings b ON b.id = f.building_id WHERE f.id = $3
 		ON CONFLICT (id) DO UPDATE SET site_id=EXCLUDED.site_id, floor_id=EXCLUDED.floor_id, name=EXCLUDED.name,
 		  vendor=EXCLUDED.vendor, model=EXCLUDED.model, stream_url=EXCLUDED.stream_url, analytics_fps=EXCLUDED.analytics_fps,
 		  pos_x=EXCLUDED.pos_x, pos_y=EXCLUDED.pos_y, pose=EXCLUDED.pose, homography=EXCLUDED.homography,
 		  image_w=EXCLUDED.image_w, image_h=EXCLUDED.image_h, max_range_m=EXCLUDED.max_range_m,
-		  simulated=EXCLUDED.simulated, fov=EXCLUDED.fov, updated_at=now(),
+		  simulated=EXCLUDED.simulated, fov=EXCLUDED.fov, fov_version=EXCLUDED.fov_version, updated_at=now(),
 		  calibration=NULL, calibration_error_m=NULL, -- a new homography invalidates the previous calibration
 		  -- the ROI is in image pixels: it survives a re-pose but not a new image size (REQ-012-3)
 		  roi = CASE WHEN cameras.image_w = EXCLUDED.image_w AND cameras.image_h = EXCLUDED.image_h THEN cameras.roi END`
 	tag, err := s.Pool.Exec(ctx, q, c.ID, c.SiteID, c.FloorID, c.Name, c.Vendor, c.Model, c.StreamURL, c.AnalyticsFPS,
-		c.Position.X, c.Position.Y, pose, c.Homography[:], c.ImageW, c.ImageH, c.MaxRangeM, c.Simulated, fovWKT)
+		c.Position.X, c.Position.Y, pose, c.Homography[:], c.ImageW, c.ImageH, c.MaxRangeM, c.Simulated, fov.FOV, fov.Visibility)
 	if err != nil {
 		return err
 	}
@@ -234,12 +246,12 @@ func (s *Store) UpsertCamera(ctx context.Context, c CameraRow, fovWKT string) er
 }
 
 // UpdateCalibration stores a fitted homography, its error, the points and the new FOV (REQ-003-5).
-func (s *Store) UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fovWKT string) error {
+func (s *Store) UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fov RawFOV) error {
 	pts, _ := json.Marshal(points)
-	q := `UPDATE cameras c SET homography=$2, calibration_error_m=$3, calibration=$4, updated_at=now(), fov=` +
-		fmt.Sprintf(fovClipSQL, "$5", "c.pos_x", "c.pos_y", "c.max_range_m") + `
+	q := `UPDATE cameras c SET homography=$2, calibration_error_m=$3, calibration=$4, updated_at=now(), fov_version=` +
+		fmt.Sprint(FOVVersion) + `, fov=` + fmt.Sprintf(fovClipSQL, "$5", "c.pos_x", "c.pos_y", "c.max_range_m", "$6") + `
 		FROM floors f WHERE f.id = c.floor_id AND c.id = $1`
-	tag, err := s.Pool.Exec(ctx, q, camID, h[:], rms, pts, fovWKT)
+	tag, err := s.Pool.Exec(ctx, q, camID, h[:], rms, pts, fov.FOV, fov.Visibility)
 	if err != nil {
 		return err
 	}
@@ -250,15 +262,15 @@ func (s *Store) UpdateCalibration(ctx context.Context, camID string, h geo.Homog
 }
 
 // SetROI stores a camera's region of interest (nil clears it) and its new FOV. REQ-012-3
-func (s *Store) SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWKT string) error {
+func (s *Store) SetROI(ctx context.Context, camID string, roi geo.Polygon, fov RawFOV) error {
 	var js []byte
 	if len(roi) > 0 {
 		js, _ = json.Marshal(roi)
 	}
-	q := `UPDATE cameras c SET roi=$2, updated_at=now(), fov=` +
-		fmt.Sprintf(fovClipSQL, "$3", "c.pos_x", "c.pos_y", "c.max_range_m") + `
+	q := `UPDATE cameras c SET roi=$2, updated_at=now(), fov_version=` + fmt.Sprint(FOVVersion) + `, fov=` +
+		fmt.Sprintf(fovClipSQL, "$3", "c.pos_x", "c.pos_y", "c.max_range_m", "$4") + `
 		FROM floors f WHERE f.id = c.floor_id AND c.id = $1`
-	tag, err := s.Pool.Exec(ctx, q, camID, js, fovWKT)
+	tag, err := s.Pool.Exec(ctx, q, camID, js, fov.FOV, fov.Visibility)
 	if err != nil {
 		return err
 	}
@@ -269,16 +281,54 @@ func (s *Store) SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWK
 }
 
 // ClipFOV clips a raw FOV the way stored FOVs are clipped, without storing it, and returns
-// GeoJSON (or null). Used by calibration dry runs. REQ-012-2
-func (s *Store) ClipFOV(ctx context.Context, floorID, fovWKT string, pos geo.Point, maxRange float64) (json.RawMessage, error) {
-	q := `SELECT COALESCE(ST_AsGeoJSON(` + fmt.Sprintf(fovClipSQL, "$2", "$3", "$4", "$5") + `), 'null')
+// GeoJSON (or null). Used by calibration dry runs. REQ-012-2, REQ-015-2
+func (s *Store) ClipFOV(ctx context.Context, floorID string, fov RawFOV, pos geo.Point, maxRange float64) (json.RawMessage, error) {
+	q := `SELECT COALESCE(ST_AsGeoJSON(` + fmt.Sprintf(fovClipSQL, "$2", "$3", "$4", "$5", "$6") + `), 'null')
 		FROM floors f WHERE f.id = $1`
 	var out string
-	err := s.Pool.QueryRow(ctx, q, floorID, fovWKT, pos.X, pos.Y, maxRange).Scan(&out)
+	err := s.Pool.QueryRow(ctx, q, floorID, fov.FOV, pos.X, pos.Y, maxRange, fov.Visibility).Scan(&out)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return json.RawMessage(out), err
+}
+
+// SetFOV replaces a camera's FOV after its floor's walls or the FOV rules changed, and bumps
+// updated_at so the vision-worker reloads. REQ-015-3
+func (s *Store) SetFOV(ctx context.Context, camID string, fov RawFOV) error {
+	q := `UPDATE cameras c SET updated_at=now(), fov_version=` + fmt.Sprint(FOVVersion) + `, fov=` +
+		fmt.Sprintf(fovClipSQL, "$2", "c.pos_x", "c.pos_y", "c.max_range_m", "$3") + `
+		FROM floors f WHERE f.id = c.floor_id AND c.id = $1`
+	tag, err := s.Pool.Exec(ctx, q, camID, fov.FOV, fov.Visibility)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FloorWalls returns a floor's wall segments. REQ-015-2
+func (s *Store) FloorWalls(ctx context.Context, floorID string) ([]geo.Segment, error) {
+	var js string
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(ST_AsGeoJSON(walls),'null') FROM floors WHERE id=$1`, floorID).Scan(&js)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return geo.WallsFromGeoJSON([]byte(js))
+}
+
+// StaleFOVCameras returns the cameras whose FOV was computed under older rules. REQ-015-3
+func (s *Store) StaleFOVCameras(ctx context.Context) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM cameras WHERE fov_version < $1 ORDER BY id`, FOVVersion)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // CameraConfigVersion fingerprints the camera configuration: it changes whenever a camera is
@@ -470,11 +520,28 @@ func (s *Store) GetCamera(ctx context.Context, id string) (*Camera, error) {
 	return &c, nil
 }
 
+// BandAreas is the area seen at each detection quality (SPEC-015 D4), in m².
+type BandAreas struct {
+	Good float64 `json:"good"`
+	Fair float64 `json:"fair"`
+	Poor float64 `json:"poor"`
+}
+
+// CameraRange is a camera's configured range and the range it detects people at. REQ-015-8
+type CameraRange struct {
+	CameraID  string  `json:"camera_id"`
+	MaxRangeM float64 `json:"max_range_m"`
+	// SuggestedMaxRangeM is the distance of the farthest cell the camera owns that is not poor,
+	// rounded down to 0.5 m; nil when it owns none.
+	SuggestedMaxRangeM *float64 `json:"suggested_max_range_m"`
+}
+
 // ZoneCoverage is coverage of one zone.
 type ZoneCoverage struct {
-	ZoneID      string  `json:"zone_id"`
-	Name        string  `json:"name"`
-	CoveragePct float64 `json:"coverage_pct"`
+	ZoneID        string     `json:"zone_id"`
+	Name          string     `json:"name"`
+	CoveragePct   float64    `json:"coverage_pct"`
+	QualityAreaM2 *BandAreas `json:"quality_area_m2,omitempty"` // filled by the api-gateway (REQ-015-8)
 }
 
 // Coverage is the coverage analysis of a floor (REQ-003-6).
@@ -487,6 +554,9 @@ type Coverage struct {
 	Union          json.RawMessage `json:"union"`
 	BlindSpots     json.RawMessage `json:"blind_spots"`
 	Zones          []ZoneCoverage  `json:"zones"`
+	// Filled by the api-gateway from the quality assessment (REQ-015-8).
+	QualityAreaM2 *BandAreas    `json:"quality_area_m2,omitempty"`
+	Cameras       []CameraRange `json:"cameras,omitempty"`
 }
 
 // GetCoverage computes coverage, overlap and blind spots in PostGIS.

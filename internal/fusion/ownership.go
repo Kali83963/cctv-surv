@@ -2,26 +2,28 @@
 package fusion
 
 import (
-	"math"
-
 	"campusvision/internal/geo"
 )
 
 // CameraView is a camera's floor position and FOV footprint.
-// MaxRange > 0 additionally limits coverage to that distance (FOVs loaded from PostGIS
-// are already clipped; raw FOVs from geo.FieldOfView are not).
+// MaxRange > 0 additionally limits coverage to that distance, and Walls to the cells the camera
+// has a line of sight to (FOVs loaded from PostGIS are already clipped; raw FOVs from
+// geo.FieldOfView are not). H and the image size give image detail (SPEC-015).
 type CameraView struct {
-	ID       string
-	Pos      geo.Point
-	FOV      geo.MultiPolygon
-	MaxRange float64
+	ID             string
+	Pos            geo.Point
+	FOV            geo.MultiPolygon
+	MaxRange       float64
+	Walls          []geo.Segment
+	H              geo.Homography // image → floor
+	ImageW, ImageH int
 }
 
 func (c CameraView) covers(p geo.Point) bool {
 	if c.MaxRange > 0 && geo.Dist(p, c.Pos) > c.MaxRange {
 		return false
 	}
-	return c.FOV.Contains(p)
+	return c.FOV.Contains(p) && !geo.Blocked(c.Pos, p, c.Walls)
 }
 
 // Ownership assigns each grid cell to at most one camera.
@@ -31,28 +33,10 @@ type Ownership struct {
 	cams  []string
 }
 
-// Build assigns each cell to the nearest camera whose FOV contains the cell centre.
-func Build(grid geo.Grid, cams []CameraView) *Ownership {
-	o := &Ownership{grid: grid, owner: make([]int16, grid.NX*grid.NY)}
-	for _, c := range cams {
-		o.cams = append(o.cams, c.ID)
-	}
-	for iy := 0; iy < grid.NY; iy++ {
-		for ix := 0; ix < grid.NX; ix++ {
-			c := grid.Center(ix, iy)
-			best, bestD := int16(-1), math.Inf(1)
-			for i, cam := range cams {
-				if !cam.covers(c) {
-					continue
-				}
-				if d := geo.Dist(c, cam.Pos); d < bestD {
-					best, bestD = int16(i), d
-				}
-			}
-			o.owner[grid.Index(ix, iy)] = best
-		}
-	}
-	return o
+// Build assigns each cell to the camera that sees a person there best (Assess): the ownership
+// mask of the vision-worker and the simulator. detectorInputPx ≤ 0 means the default. REQ-015-6
+func Build(grid geo.Grid, cams []CameraView, detectorInputPx int) *Ownership {
+	return Assess(grid, cams, detectorInputPx).Ownership()
 }
 
 // Owner returns the owning camera of the cell containing p.

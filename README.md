@@ -211,6 +211,23 @@ Then check it:
 
 Encryption at rest is the deployment's disk encryption. In compose, `recorder-index` runs as root because MediaMTX writes the volume as root; in production, run both as one service user that owns the volume.
 
+## Walls and detection quality (SPEC-015)
+
+Walls are opaque: a camera's stored field of view stops at them, and doors are the gaps between wall segments. The FOV is recomputed when the camera, its calibration or its ROI changes. The api-gateway also recomputes, once at start-up, any FOV stored before walls were taken into account. `go run ./tools/seed` recomputes a floor's cameras after loading its walls.
+
+The **Detection quality** layer in the UI shows how tall a standing person (1.7 m) appears at the detector's input:
+- **good** is 64 px or more;
+- **fair** is 32 to 64 px;
+- **poor** is under 32 px, where most people are missed.
+
+Each cell belongs to the camera that shows it best, and the vision-worker counts people with the same ownership.
+- `GET /v1/floors/{id}/quality` returns the cells.
+- `GET /v1/floors/{id}/coverage` adds the area in each band and, per camera, `suggested_max_range_m`: how far it still detects people. You can apply that value as the camera's `max_range_m` by hand.
+
+| Variable | Service | Default | Purpose |
+|---|---|---|---|
+| `DETECTOR_INPUT_PX` | api-gateway, vision-worker | `640` | The detector's input size. Set it in the shared environment so ownership and the quality layer agree |
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:

@@ -148,6 +148,10 @@ type FloorSpec struct {
 	Grid            geo.Grid
 	Zones           []ZoneSpec
 	Cameras         []CameraSpec
+	Walls           []geo.Segment // block simulated cameras' and owners' line of sight (SPEC-015)
+	// DetectorInputPx is the detector's input size, for ownership by image detail; 0 means
+	// fusion.DefaultDetectorInputPx. REQ-015-10
+	DetectorInputPx int
 }
 
 // Floor runs all cameras of one floor against one simulated world.
@@ -170,9 +174,10 @@ func BuildOwnership(spec FloorSpec) *fusion.Ownership {
 				fov = geo.MultiPolygon{p}
 			}
 		}
-		views = append(views, fusion.CameraView{ID: c.ID, Pos: c.Pos, FOV: fov, MaxRange: c.MaxRange})
+		views = append(views, fusion.CameraView{ID: c.ID, Pos: c.Pos, FOV: fov, MaxRange: c.MaxRange, Walls: spec.Walls,
+			H: c.H, ImageW: c.ImageW, ImageH: c.ImageH})
 	}
-	return fusion.Build(spec.Grid, views)
+	return fusion.Build(spec.Grid, views, spec.DetectorInputPx)
 }
 
 // NewSimFloor builds a floor whose simulated cameras observe a simulated world, and whose real
@@ -208,6 +213,7 @@ func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*F
 		case !c.detects():
 		case c.Simulated && f.World != nil:
 			det := sim.NewCamera(*c.Pose, f.World, noise, seed+int64(i)+1)
+			det.Walls = spec.Walls
 			cam := NewCamera(c.ID, c.H, det, f.Own)
 			cam.ROI = c.ROI
 			f.Cameras = append(f.Cameras, cam)

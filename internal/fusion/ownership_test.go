@@ -7,6 +7,7 @@ import (
 )
 
 // REQ-004-5: in the overlap, the nearer camera owns the cell; outside all FOVs nobody does.
+// Without H neither camera shows any detail, so it is a tie the nearer one wins (REQ-015-6).
 func TestNearestCameraOwnsOverlap(t *testing.T) {
 	grid := geo.NewGrid(0, 0, 20, 10, 0.5)
 	fovA := geo.MultiPolygon{geo.Poly(0, 0, 12, 0, 12, 10, 0, 10)}
@@ -14,7 +15,7 @@ func TestNearestCameraOwnsOverlap(t *testing.T) {
 	o := Build(grid, []CameraView{
 		{ID: "A", Pos: geo.Point{X: 0, Y: 5}, FOV: fovA},
 		{ID: "B", Pos: geo.Point{X: 20, Y: 5}, FOV: fovB},
-	})
+	}, 0)
 	cases := []struct {
 		p    geo.Point
 		want string

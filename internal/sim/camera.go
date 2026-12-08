@@ -31,6 +31,7 @@ type Camera struct {
 	Pose  geo.CameraPose
 	Noise Noise
 	World *World
+	Walls []geo.Segment // a person behind a wall is not seen (REQ-015-4)
 	rng   *rand.Rand
 }
 
@@ -39,8 +40,12 @@ func NewCamera(pose geo.CameraPose, w *World, noise Noise, seed int64) *Camera {
 	return &Camera{Pose: pose, Noise: noise, World: w, rng: rand.New(rand.NewSource(seed))}
 }
 
-// VisibleBox returns the pixel box of a person standing at p, or ok=false if not visible.
+// VisibleBox returns the pixel box of a person standing at p, or ok=false if not visible: behind
+// the camera, feet out of frame, too small, or hidden by a wall (REQ-015-4).
 func (c *Camera) VisibleBox(p geo.Point) (track.Box, bool) {
+	if geo.Blocked(c.Pose.Position(), p, c.Walls) {
+		return track.Box{}, false
+	}
 	foot, ok1 := c.Pose.WorldToImage(p.X, p.Y, 0)
 	head, ok2 := c.Pose.WorldToImage(p.X, p.Y, PersonHeightM)
 	if !ok1 || !ok2 {

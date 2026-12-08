@@ -45,6 +45,15 @@ type Floor struct {
 	Cameras []Camera        `json:"cameras"`
 }
 
+// Segments returns the floor's walls as segments (SPEC-015).
+func (f Floor) Segments() []geo.Segment {
+	out := make([]geo.Segment, len(f.Walls))
+	for i, w := range f.Walls {
+		out[i] = geo.Segment{A: geo.Point{X: w[0][0], Y: w[0][1]}, B: geo.Point{X: w[1][0], Y: w[1][1]}}
+	}
+	return out
+}
+
 // Zone is a named area with a capacity.
 type Zone struct {
 	ID       string       `json:"id"`

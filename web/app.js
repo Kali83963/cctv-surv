@@ -28,6 +28,13 @@ const REC_STATUS = {
   off: { color: '#6b7280', icon: '○', label: 'Recording off' },
 };
 const recStatus = (c) => (c.simulated || !c.recording ? null : REC_STATUS[c.recording.status] || null);
+// Detection quality (SPEC-015 REQ-015-9): sequential, one hue (violet; blue is the heatmap's),
+// darker = a taller person in the image. Status hues are reserved, so none is used here.
+const QUALITY = {
+  good: { color: '#4b2fa8', label: 'Good' },
+  fair: { color: '#9580dc', label: 'Fair' },
+  poor: { color: '#d6ccf4', label: 'Poor' },
+};
 const HEALTH_REFRESH_MS = 5000;
 const LIVE_ALPHA = 1 / 30; // 30-second exponential average for the live heatmap
 const LIVE_MAX = 1;        // live scale: 0..1 person per cell
@@ -36,6 +43,7 @@ const state = {
   floor: null, coverage: null, mode: 'live', es: null,
   heat: new Map(), heatMax: LIVE_MAX, heatTitle: '', heatUnit: '',
   zoneRows: [], view: null, cells: null, healthTimer: null,
+  quality: null, qualityCells: null, // REQ-015-7: loaded when the layer is first shown
 };
 
 async function api(path) {
@@ -85,6 +93,8 @@ async function loadFloor(id) {
     [state.floor, state.coverage] = await Promise.all([api(`/v1/floors/${id}`), api(`/v1/floors/${id}/coverage`)]);
   } catch (e) { status(`Could not load floor: ${e.message}`); return; }
   state.heat = new Map();
+  state.quality = null; state.qualityCells = null;
+  if ($('l-quality').checked) loadQuality();
   state.zoneRows = state.floor.zones.map((z) => ({ zone_id: z.zone_id || z.id, name: z.name, count: null, capacity: z.capacity }));
   state.cells = null;
   renderCoverage(); renderCams(); renderZones();
@@ -113,7 +123,13 @@ function wireControls() {
   $('floor').onchange = (e) => loadFloor(e.target.value);
   $('mode-live').onclick = () => setMode('live');
   $('mode-hist').onclick = () => setMode('hist');
-  for (const id of ['l-heat', 'l-fov', 'l-blind', 'l-zones']) $(id).onchange = draw;
+  for (const id of ['l-fov', 'l-blind', 'l-zones']) $(id).onchange = draw;
+  // The heatmap and detection quality both fill cells: one at a time.
+  $('l-heat').onchange = () => { if ($('l-heat').checked) $('l-quality').checked = false; draw(); };
+  $('l-quality').onchange = () => {
+    if ($('l-quality').checked) { $('l-heat').checked = false; if (!state.quality) loadQuality(); }
+    draw();
+  };
   for (const b of $('presets').querySelectorAll('button')) {
     b.onclick = () => { setPreset(Number(b.dataset.min)); $('job').value = ''; loadHistory(); };
   }
@@ -276,11 +292,39 @@ function renderZones() {
   }
 }
 
+// loadQuality fetches the detection-quality layer of the shown floor. REQ-015-7
+async function loadQuality() {
+  const f = state.floor;
+  let q;
+  try { q = await api(`/v1/floors/${f.id}/quality`); } catch (e) { status(`Could not load detection quality: ${e.message}`); return; }
+  if (state.floor !== f) return;
+  state.quality = q;
+  state.qualityCells = new Map(q.cells.map(([ix, iy, cam, px, band]) => [`${ix},${iy}`, { cam, px, band }]));
+  $('quality-legend').title = `Height of a standing person at the detector's ${q.detector_input_px} px input`;
+  draw();
+}
+
 function renderCoverage() {
   const c = state.coverage;
   $('cov-pct').textContent = `${fmt(c.coverage_pct)} %`;
   $('cov-overlap').textContent = `${fmt(c.overlap_area_m2, 0)} m²`;
   $('cov-zones').innerHTML = c.zones.map((z) => `<li><span>${escapeHTML(z.name)}</span><span>${fmt(z.coverage_pct, 0)} %</span></li>`).join('');
+  // REQ-015-9: the walkable area by detection quality, as a bar with a labelled row per band.
+  const qa = c.quality_area_m2;
+  if (qa && c.walkable_area_m2 > 0) {
+    const pct = (a) => (100 * a) / c.walkable_area_m2;
+    const bands = ['good', 'fair', 'poor'];
+    $('cov-quality').innerHTML = `<div class="kv"><span>Detection quality (share of walkable area)</span></div>
+      <div class="qbar" role="img" aria-label="${bands.map((b) => `${QUALITY[b].label} ${fmt(pct(qa[b]), 0)} %`).join(', ')}">
+        ${bands.map((b) => `<i style="width:${pct(qa[b])}%;background:${QUALITY[b].color}"></i>`).join('')}</div>
+      ${bands.map((b) => `<div class="kv"><span><i class="sw q-${b}"></i> ${QUALITY[b].label}</span><b>${fmt(pct(qa[b]), 0)} %</b></div>`).join('')}`;
+  } else $('cov-quality').innerHTML = '';
+  // REQ-015-8/9: where a camera's range is longer than the distance it detects people at. The
+  // suggestion is rounded down to 0.5 m, so under 1 m shorter is rounding, not worth listing.
+  const names = new Map(state.floor.cameras.map((cam) => [cam.id, cam.name]));
+  const short = (c.cameras || []).filter((r) => r.suggested_max_range_m != null && r.suggested_max_range_m <= r.max_range_m - 1);
+  $('cov-ranges').innerHTML = short.length ? `<li class="muted"><span>Detects people only up to</span></li>` + short.map((r) =>
+    `<li><span>${escapeHTML(names.get(r.camera_id) || r.camera_id)}</span><span>${fmt(r.suggested_max_range_m, 1)} m of ${fmt(r.max_range_m, 0)} m</span></li>`).join('') : '';
 }
 
 function renderCams() {
@@ -435,6 +479,15 @@ function draw() {
     ctx.fillStyle = hatch(ctx);
     ctx.fill('evenodd');
   }
+  // detection quality cells (REQ-015-9)
+  if ($('l-quality').checked && state.quality) {
+    const g = state.quality.grid, size = g.cell_m * s;
+    for (const [k, q] of state.qualityCells) {
+      const [ix, iy] = k.split(',').map(Number);
+      ctx.fillStyle = QUALITY[q.band].color;
+      ctx.fillRect(v.X(g.origin_x + ix * g.cell_m), v.Y(g.origin_y + (iy + 1) * g.cell_m), size + 0.5, size + 0.5);
+    }
+  }
   // heatmap cells
   if ($('l-heat').checked) {
     const cell = f.cell_m, size = cell * s;
@@ -501,6 +554,13 @@ function draw() {
     }
   }
   // legend
+  const showQ = $('l-quality').checked;
+  $('heat-legend').hidden = showQ;
+  $('quality-legend').hidden = !showQ;
+  if (showQ) {
+    $('legend-title').textContent = state.quality ? `Person height at the detector (${state.quality.detector_input_px} px input)` : 'Loading detection quality…';
+    return;
+  }
   $('legend-title').textContent = state.heatTitle || 'Occupancy';
   $('legend-mid').textContent = fmt(state.heatMax / 2, state.heatMax < 2 ? 2 : 0);
   $('legend-max').textContent = `≥ ${fmt(state.heatMax, state.heatMax < 2 ? 2 : 0)} ${state.heatUnit}`;
@@ -543,7 +603,15 @@ function onHover(e) {
     const val = state.heat.get(`${ix},${iy}`) || 0;
     const zone = f.zones.find((z) => { const ring = geomPolys(z.geometry)[0]?.[0]; return ring && inRing(ring, w.x, w.y); });
     const blind = state.coverage && geomPolys(state.coverage.blind_spots).some((p) => inRing(p[0], w.x, w.y) && !p.slice(1).some((h) => inRing(h, w.x, w.y)));
-    html = `${zone ? `<b>${escapeHTML(zone.name)}</b><br>` : ''}${fmt(val, state.heatMax < 2 ? 3 : 0)} ${state.heatUnit} in this cell` +
+    let what = `${fmt(val, state.heatMax < 2 ? 3 : 0)} ${state.heatUnit} in this cell`;
+    if ($('l-quality').checked && state.quality) { // REQ-015-9
+      const g = state.quality.grid;
+      const q = state.qualityCells.get(`${Math.floor((w.x - g.origin_x) / g.cell_m)},${Math.floor((w.y - g.origin_y) / g.cell_m)}`);
+      const cam = q && f.cameras.find((c) => c.id === q.cam);
+      what = q ? `Detection quality: <b>${QUALITY[q.band].label}</b><br>${escapeHTML(cam ? cam.name : q.cam)} · a person is ${fmt(q.px, 0)} px tall at the detector`
+        : 'Not seen by any camera';
+    }
+    html = `${zone ? `<b>${escapeHTML(zone.name)}</b><br>` : ''}${what}` +
       `<br><span class="muted">(${fmt(w.x)} m, ${fmt(w.y)} m)${blind ? ' · blind spot' : ''}</span>`;
   }
   tip.innerHTML = html;

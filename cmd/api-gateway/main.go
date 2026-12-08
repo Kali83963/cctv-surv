@@ -84,7 +84,18 @@ func main() {
 	if err != nil || retention < 1 || retention > 365 {
 		fatal("RECORDING_RETENTION_DAYS", errors.New("must be a number of days, 1..365"))
 	}
-	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention}
+	detectorPx, err := config.DetectorInputPx()
+	if err != nil {
+		fatal("config", err)
+	}
+	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention,
+		detectorPx: detectorPx}
+	// FOVs stored under older rules (before wall occlusion) are recomputed once. REQ-015-3
+	if n, err := api.svc.RecomputeStale(ctx); err != nil {
+		slog.Error("recompute FOVs", "err", err, "cameras_done", n)
+	} else if n > 0 {
+		slog.Info("recomputed camera FOVs under the current rules", "cameras", n, "fov_version", store.FOVVersion)
+	}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
 		api.relay = newRelaySyncer(st, relayAPI, box)
 		go api.relay.run(ctx)

@@ -21,7 +21,7 @@ func demoSpec(t *testing.T) FloorSpec {
 		t.Fatal(err)
 	}
 	fl := f.Buildings[0].Floors[0]
-	spec := FloorSpec{SiteID: f.Site.ID, FloorID: fl.ID, Grid: fl.Grid()}
+	spec := FloorSpec{SiteID: f.Site.ID, FloorID: fl.ID, Grid: fl.Grid(), Walls: fl.Segments()}
 	for _, z := range fl.Zones {
 		spec.Zones = append(spec.Zones, ZoneSpec{ID: z.ID, Name: z.Name, Kind: z.Kind, Capacity: z.Capacity, Poly: z.Poly()})
 	}

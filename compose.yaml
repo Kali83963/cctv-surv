@@ -15,6 +15,9 @@ x-appenv: &appenv
   RELAY_RTSP_URL: rtsp://mediamtx:8554
   # Recording (SPEC-014): default retention per camera; a camera's policy may override it.
   RECORDING_RETENTION_DAYS: "14"
+  # Detector input size (SPEC-015 REQ-015-10): ownership in the vision-worker and the detection
+  # quality layer in the api-gateway must use the same value.
+  DETECTOR_INPUT_PX: "640"
 
 services:
   postgres:

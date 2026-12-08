@@ -29,7 +29,7 @@ func TestRecordingStore(t *testing.T) {
 	})
 	row := CameraRow{ID: id, FloorID: floors[0], Name: id, StreamURL: "rtsp://192.0.2.1/s", AnalyticsFPS: 5, MaxRangeM: 10,
 		Position: geo.Point{X: 1, Y: 1}, Homography: geo.Homography{1, 0, 0, 0, 1, 0, 0, 0, 1}, ImageW: 640, ImageH: 360}
-	if err := st.UpsertCamera(ctx, row, ""); err != nil {
+	if err := st.UpsertCamera(ctx, row, RawFOV{}); err != nil {
 		t.Fatal(err)
 	}
 	c, err := st.GetCamera(ctx, id)

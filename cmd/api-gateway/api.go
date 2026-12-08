@@ -32,6 +32,7 @@ type apiStore interface {
 	ListAudit(ctx context.Context, f store.AuditFilter) ([]store.AuditRecord, error)
 	CameraSegments(ctx context.Context, camID string, from, to time.Time) ([]recording.Segment, error)
 	RecordingStorage(ctx context.Context) (*recording.Storage, []recording.Stats, error)
+	CameraConfigVersion(ctx context.Context) (string, error)
 }
 
 // API holds the HTTP handlers.
@@ -44,6 +45,9 @@ type API struct {
 	auth  *auth.Auth
 	// Default recording retention in days (RECORDING_RETENTION_DAYS, SPEC-014).
 	retentionDays int
+	// detectorPx is DETECTOR_INPUT_PX (REQ-015-10); 0 means the default.
+	detectorPx int
+	quality    qualityCache
 }
 
 const maxRange = 31 * 24 * time.Hour
@@ -63,6 +67,7 @@ func (a *API) routeTable() []route {
 		{"GET /v1/sites", auth.AggregatesRead, a.listSites},
 		{"GET /v1/floors/{id}", auth.AggregatesRead, a.getFloor},
 		{"GET /v1/floors/{id}/coverage", auth.AggregatesRead, a.getCoverage},
+		{"GET /v1/floors/{id}/quality", auth.AggregatesRead, a.getQuality},
 		{"GET /v1/floors/{id}/heatmap", auth.AggregatesRead, a.getHeatmap},
 		{"GET /v1/floors/{id}/timeseries", auth.AggregatesRead, a.getTimeSeries},
 		{"GET /v1/floors/{id}/live", auth.LiveRead, a.live},
@@ -219,6 +224,9 @@ func (a *API) getCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cv, err := a.st.GetCoverage(r.Context(), r.PathValue("id"))
+	if err == nil {
+		err = a.addQuality(r.Context(), cv)
+	}
 	respond(w, cv, err)
 }
 

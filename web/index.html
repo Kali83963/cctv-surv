@@ -17,6 +17,7 @@
     <fieldset class="layers">
       <legend class="sr">Layers</legend>
       <label><input type="checkbox" id="l-heat" checked> Heatmap</label>
+      <label><input type="checkbox" id="l-quality"> Detection quality</label>
       <label><input type="checkbox" id="l-fov" checked> Camera views</label>
       <label><input type="checkbox" id="l-blind" checked> Blind spots</label>
       <label><input type="checkbox" id="l-zones" checked> Zones</label>
@@ -50,10 +51,15 @@
       <div id="tip" class="tip" hidden></div>
       <div class="legend" id="legend">
         <span id="legend-title">People per cell</span>
-        <div class="rampbox">
+        <div class="rampbox" id="heat-legend">
           <div class="ramp"></div>
           <div class="ticks"><span>0</span><span id="legend-mid"></span><span id="legend-max"></span></div>
         </div>
+        <span id="quality-legend" class="qlegend" hidden>
+          <span class="key"><i class="sw q-good"></i>Good: ≥ 64 px</span>
+          <span class="key"><i class="sw q-fair"></i>Fair: 32–64 px</span>
+          <span class="key"><i class="sw q-poor"></i>Poor: &lt; 32 px</span>
+        </span>
         <span class="key"><i class="sw fov"></i>Camera view</span>
         <span class="key"><i class="sw blind"></i>Blind spot</span>
       </div>
@@ -81,7 +87,9 @@
         <h2>Coverage</h2>
         <div class="kv"><span>Walkable area covered</span><b id="cov-pct">–</b></div>
         <div class="kv"><span>Overlap between cameras</span><b id="cov-overlap">–</b></div>
+        <div id="cov-quality" class="covquality"></div>
         <ul id="cov-zones" class="covzones"></ul>
+        <ul id="cov-ranges" class="covzones"></ul>
       </section>
 
       <section class="card">
