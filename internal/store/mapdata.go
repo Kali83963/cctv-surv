@@ -95,7 +95,13 @@ type Camera struct {
 	MaxRangeM         float64         `json:"max_range_m"`
 	FOV               json.RawMessage `json:"fov"`
 	CalibrationErrorM *float64        `json:"calibration_error_m"`
-	Simulated         bool            `json:"simulated"`
+	// CalibrationPoints are the image↔floor pairs of the stored calibration (REQ-012-2).
+	CalibrationPoints []geo.Correspondence `json:"calibration_points"`
+	// ROI is the region of interest in image pixels; null means the whole image (REQ-012-3).
+	ROI            geo.Polygon   `json:"roi"`
+	Simulated      bool          `json:"simulated"`
+	Health         *CameraHealth `json:"health,omitempty"` // REQ-009-5; nil until a worker reports
+	HasCredentials bool          `json:"has_credentials"`  // REQ-008-5: credentials themselves are never returned
 }
 
 // FOVPolygons parses the stored (clipped) FOV.
@@ -210,7 +216,9 @@ func (s *Store) UpsertCamera(ctx context.Context, c CameraRow, fovWKT string) er
 		  pos_x=EXCLUDED.pos_x, pos_y=EXCLUDED.pos_y, pose=EXCLUDED.pose, homography=EXCLUDED.homography,
 		  image_w=EXCLUDED.image_w, image_h=EXCLUDED.image_h, max_range_m=EXCLUDED.max_range_m,
 		  simulated=EXCLUDED.simulated, fov=EXCLUDED.fov, updated_at=now(),
-		  calibration=NULL, calibration_error_m=NULL -- a new homography invalidates the previous calibration`
+		  calibration=NULL, calibration_error_m=NULL, -- a new homography invalidates the previous calibration
+		  -- the ROI is in image pixels: it survives a re-pose but not a new image size (REQ-012-3)
+		  roi = CASE WHEN cameras.image_w = EXCLUDED.image_w AND cameras.image_h = EXCLUDED.image_h THEN cameras.roi END`
 	tag, err := s.Pool.Exec(ctx, q, c.ID, c.SiteID, c.FloorID, c.Name, c.Vendor, c.Model, c.StreamURL, c.AnalyticsFPS,
 		c.Position.X, c.Position.Y, pose, c.Homography[:], c.ImageW, c.ImageH, c.MaxRangeM, c.Simulated, fovWKT)
 	if err != nil {
@@ -236,6 +244,46 @@ func (s *Store) UpdateCalibration(ctx context.Context, camID string, h geo.Homog
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetROI stores a camera's region of interest (nil clears it) and its new FOV. REQ-012-3
+func (s *Store) SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWKT string) error {
+	var js []byte
+	if len(roi) > 0 {
+		js, _ = json.Marshal(roi)
+	}
+	q := `UPDATE cameras c SET roi=$2, updated_at=now(), fov=` +
+		fmt.Sprintf(fovClipSQL, "$3", "c.pos_x", "c.pos_y", "c.max_range_m") + `
+		FROM floors f WHERE f.id = c.floor_id AND c.id = $1`
+	tag, err := s.Pool.Exec(ctx, q, camID, js, fovWKT)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClipFOV clips a raw FOV the way stored FOVs are clipped, without storing it, and returns
+// GeoJSON (or null). Used by calibration dry runs. REQ-012-2
+func (s *Store) ClipFOV(ctx context.Context, floorID, fovWKT string, pos geo.Point, maxRange float64) (json.RawMessage, error) {
+	q := `SELECT COALESCE(ST_AsGeoJSON(` + fmt.Sprintf(fovClipSQL, "$2", "$3", "$4", "$5") + `), 'null')
+		FROM floors f WHERE f.id = $1`
+	var out string
+	err := s.Pool.QueryRow(ctx, q, floorID, fovWKT, pos.X, pos.Y, maxRange).Scan(&out)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return json.RawMessage(out), err
+}
+
+// CameraConfigVersion fingerprints the camera configuration: it changes whenever a camera is
+// added, removed or updated. The vision-worker polls it to reload. REQ-012-5
+func (s *Store) CameraConfigVersion(ctx context.Context) (string, error) {
+	var v string
+	err := s.Pool.QueryRow(ctx, `SELECT count(*)::text || '/' || COALESCE(max(updated_at)::text, '') FROM cameras`).Scan(&v)
+	return v, err
 }
 
 // ---- reads ----
@@ -327,19 +375,41 @@ func (s *Store) ListZones(ctx context.Context, floorID string) ([]Zone, error) {
 	return zones, rows.Err()
 }
 
-const cameraCols = `id, site_id, floor_id, name, vendor, model, stream_url, status, analytics_fps, pos_x, pos_y,
-	pose, homography, image_w, image_h, max_range_m, COALESCE(ST_AsGeoJSON(fov),'null'), calibration_error_m, simulated`
+// cameraSelect reads cameras with their latest health report. A report older than
+// healthStaleAfter means no worker is reading the camera, so it is shown as offline.
+const cameraSelect = `SELECT c.id, c.site_id, c.floor_id, c.name, c.vendor, c.model, c.stream_url, c.status, c.analytics_fps,
+	c.pos_x, c.pos_y, c.pose, c.homography, c.image_w, c.image_h, c.max_range_m, COALESCE(ST_AsGeoJSON(c.fov),'null'),
+	c.calibration_error_m, COALESCE(c.calibration, 'null'::jsonb), COALESCE(c.roi, 'null'::jsonb), c.simulated,
+	h.camera_id IS NOT NULL, COALESCE(h.status,''), COALESCE(h.fps,0), COALESCE(h.bitrate_kbps,0), COALESCE(h.codec,''),
+	COALESCE(h.width,0), COALESCE(h.height,0), h.last_frame_at, COALESCE(h.reconnects,0), COALESCE(h.last_error,''),
+	COALESCE(h.updated_at, now()), COALESCE(h.updated_at < now() - interval '15 seconds', false),
+	EXISTS (SELECT 1 FROM camera_secrets s WHERE s.camera_id = c.id)
+	FROM cameras c LEFT JOIN camera_health h ON h.camera_id = c.id`
 
 func scanCamera(row pgx.Row) (Camera, error) {
 	var c Camera
 	var pose []byte
 	var h []float64
 	var fov string
+	var calib, roi []byte
 	var fps float32
+	var hasHealth, stale bool
+	var hl CameraHealth
+	var hfps, hkbps float32
 	err := row.Scan(&c.ID, &c.SiteID, &c.FloorID, &c.Name, &c.Vendor, &c.Model, &c.StreamURL, &c.Status, &fps,
-		&c.Position.X, &c.Position.Y, &pose, &h, &c.ImageW, &c.ImageH, &c.MaxRangeM, &fov, &c.CalibrationErrorM, &c.Simulated)
+		&c.Position.X, &c.Position.Y, &pose, &h, &c.ImageW, &c.ImageH, &c.MaxRangeM, &fov, &c.CalibrationErrorM, &calib, &roi, &c.Simulated,
+		&hasHealth, &hl.Status, &hfps, &hkbps, &hl.Codec, &hl.Width, &hl.Height, &hl.LastFrameAt, &hl.Reconnects,
+		&hl.LastError, &hl.UpdatedAt, &stale, &c.HasCredentials)
 	if err != nil {
 		return c, err
+	}
+	if hasHealth {
+		hl.FPS, hl.BitrateKbps = round1(float64(hfps)), round1(float64(hkbps))
+		if stale {
+			hl.Status, hl.FPS, hl.BitrateKbps = "offline", 0, 0
+			hl.LastError = "no health report for 15 s (vision-worker down?)"
+		}
+		c.Health = &hl
 	}
 	c.AnalyticsFPS = float64(fps)
 	if len(pose) > 0 {
@@ -350,12 +420,14 @@ func scanCamera(row pgx.Row) (Camera, error) {
 	}
 	copy(c.Homography[:], h)
 	c.FOV = json.RawMessage(fov)
+	_ = json.Unmarshal(calib, &c.CalibrationPoints) // "null" leaves them empty
+	_ = json.Unmarshal(roi, &c.ROI)
 	return c, nil
 }
 
 // ListCameras returns a floor's cameras.
 func (s *Store) ListCameras(ctx context.Context, floorID string) ([]Camera, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT `+cameraCols+` FROM cameras WHERE floor_id=$1 ORDER BY id`, floorID)
+	rows, err := s.Pool.Query(ctx, cameraSelect+` WHERE c.floor_id=$1 ORDER BY c.id`, floorID)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +445,7 @@ func (s *Store) ListCameras(ctx context.Context, floorID string) ([]Camera, erro
 
 // GetCamera returns one camera.
 func (s *Store) GetCamera(ctx context.Context, id string) (*Camera, error) {
-	c, err := scanCamera(s.Pool.QueryRow(ctx, `SELECT `+cameraCols+` FROM cameras WHERE id=$1`, id))
+	c, err := scanCamera(s.Pool.QueryRow(ctx, cameraSelect+` WHERE c.id=$1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

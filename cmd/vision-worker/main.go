@@ -1,7 +1,10 @@
 // Command vision-worker runs the perception pipeline for every camera it is assigned and
 // publishes per-frame detections to JetStream (SPEC-004).
 //
-// M0 uses simulated cameras (ADR-004). Live mode follows wall-clock time; replay mode
+// Simulated cameras produce detections (ADR-004). Real cameras are ingested through the
+// MediaMTX relay (SPEC-009) and, with an inference server, decoded and detected (SPEC-010).
+// In live mode, camera changes (new cameras, calibrations, ROIs) are picked up within 15 s
+// without a restart (SPEC-012 REQ-012-5). Live mode follows wall-clock time; replay mode
 // processes a past time range as fast as possible, as recorded footage would be.
 //
 //	go run ./cmd/vision-worker                                  # live
@@ -12,21 +15,23 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"campusvision/internal/bus"
 	"campusvision/internal/config"
 	"campusvision/internal/events"
+	"campusvision/internal/infer"
 	"campusvision/internal/pipeline"
 	"campusvision/internal/sim"
 	"campusvision/internal/store"
@@ -41,11 +46,15 @@ type options struct {
 	from, to  time.Time
 	replay    bool
 	replaySpd float64
+	format    events.Format
+	// realDetect: an inference server is configured, so real cameras with a stream run the
+	// detector (SPEC-010) and own grid cells.
+	realDetect bool
 }
 
 func main() {
 	var o options
-	var tzName, from, to string
+	var tzName, from, to, format string
 	flag.StringVar(&o.floor, "floor", "", "only run this floor (default: all floors with simulated cameras)")
 	flag.Float64Var(&o.fps, "fps", 5, "analytics frames per second")
 	flag.Float64Var(&o.scale, "scale", 1, "simulated population multiplier")
@@ -54,9 +63,14 @@ func main() {
 	flag.StringVar(&from, "replay-from", "", "replay mode: start time (RFC3339)")
 	flag.StringVar(&to, "replay-to", "", "replay mode: end time (RFC3339)")
 	flag.Float64Var(&o.replaySpd, "replay-speed", 0, "replay speed multiple of real time (0 = as fast as possible)")
+	flag.StringVar(&format, "event-format", config.Env("EVENT_FORMAT", string(events.FormatProto)),
+		"detection event wire format: proto, or json for rollback (SPEC-007)")
 	flag.Parse()
 
 	var err error
+	if o.format, err = events.ParseFormat(format); err != nil {
+		fatal("bad -event-format", err)
+	}
 	if o.tz, err = time.LoadLocation(tzName); err != nil {
 		fatal("bad -tz", err)
 	}
@@ -94,63 +108,140 @@ func main() {
 		fatal("ensure streams", err)
 	}
 
-	floors := waitForFloors(ctx, st, o)
-	if ctx.Err() != nil {
-		return
-	}
-
 	if o.replay {
+		floors, _ := waitForFloors(ctx, st, o)
 		for _, f := range floors {
+			if len(f.Cameras) == 0 {
+				continue
+			}
 			if err := runReplay(ctx, st, js, f, o); err != nil {
 				fatal("replay", err)
 			}
 		}
 		return
 	}
+
 	var wg sync.WaitGroup
-	for _, f := range floors {
+	// Real cameras: ingest through the relay and report health (REQ-009-6); with an inference
+	// server, also decode → detect → track → publish (REQ-010-3).
+	var ing *ingest
+	if relayURL := config.Env("RELAY_RTSP_URL", "rtsp://localhost:8554"); relayURL != "off" {
+		ing = newIngest(st, nc, relayURL)
+		if addr := config.Env("INFER_URL", ""); addr != "" && addr != "off" {
+			icfg := infer.DefaultConfig()
+			icfg.Model = config.Env("INFER_MODEL", icfg.Model)
+			if v, err := strconv.ParseFloat(config.Env("DETECT_MIN_SCORE", ""), 64); err == nil {
+				icfg.MinScore = v
+			}
+			client, err := infer.Dial(addr, icfg)
+			if err != nil {
+				fatal("inference client", err)
+			}
+			defer client.Close()
+			ing.det = &detectEnv{client: client, cfg: icfg, publish: func(ctx context.Context, b events.DetectionBatch) error {
+				_, err := publish(ctx, js, o.format, []events.DetectionBatch{b})
+				return err
+			}}
+			o.realDetect = true
+			slog.Info("real-camera detection enabled", "infer", addr, "model", icfg.Model, "min_score", icfg.MinScore)
+		}
 		wg.Add(1)
-		go func(f *pipeline.Floor) {
+		go func() {
 			defer wg.Done()
-			runLive(ctx, js, f, o)
-		}(f)
+			ing.run(ctx)
+		}()
+	}
+	// Each generation runs the floors as loaded; a camera change ends it and starts the next.
+	version, err := st.CameraConfigVersion(ctx)
+	if err != nil {
+		slog.Warn("camera configuration version", "err", err)
+	}
+	floors, targets := waitForFloors(ctx, st, o)
+	for ctx.Err() == nil {
+		if ing != nil {
+			ing.setTargets(targets)
+		}
+		gen, stopGen := context.WithCancel(ctx)
+		var gwg sync.WaitGroup
+		for _, f := range floors {
+			if len(f.Cameras) == 0 {
+				continue // real cameras only: driven by ingest
+			}
+			gwg.Add(1)
+			go func(f *pipeline.Floor) {
+				defer gwg.Done()
+				runLive(gen, js, f, o)
+			}(f)
+		}
+		version, floors, targets = waitForConfigChange(ctx, st, o, version)
+		stopGen()
+		gwg.Wait()
 	}
 	wg.Wait()
 	slog.Info("vision-worker stopped")
 }
 
-// waitForFloors loads floors with simulated cameras, retrying until some exist (the stack may still be seeding).
-func waitForFloors(ctx context.Context, st *store.Store, o options) []*pipeline.Floor {
+// configPoll is how often the worker checks for camera changes. REQ-012-5
+const configPoll = 15 * time.Second
+
+// waitForConfigChange blocks until the camera configuration fingerprint changes and the floors
+// reload, then returns the new state. It returns when ctx ends. REQ-012-5
+func waitForConfigChange(ctx context.Context, st *store.Store, o options, version string) (string, []*pipeline.Floor, map[string]detectTarget) {
+	t := time.NewTicker(configPoll)
+	defer t.Stop()
 	for {
-		floors, err := loadFloors(ctx, st, o)
+		select {
+		case <-ctx.Done():
+			return version, nil, nil
+		case <-t.C:
+		}
+		v, err := st.CameraConfigVersion(ctx)
+		if err != nil || v == version {
+			continue
+		}
+		floors, targets, err := loadFloors(ctx, st, o)
+		if err != nil {
+			slog.Warn("reloading floors after a camera change; will retry", "err", err)
+			continue // version not advanced: retried at the next tick
+		}
+		slog.Info("camera configuration changed: floors reloaded", "floors", len(floors), "detecting_real", len(targets))
+		return v, floors, targets
+	}
+}
+
+// waitForFloors loads floors with detecting cameras, retrying until some exist (the stack may still be seeding).
+func waitForFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, map[string]detectTarget) {
+	for {
+		floors, targets, err := loadFloors(ctx, st, o)
 		if err != nil {
 			slog.Warn("loading floors", "err", err)
 		} else if len(floors) > 0 {
-			return floors
+			return floors, targets
 		} else {
-			slog.Info("no floors with simulated cameras yet; waiting (run tools/seed)")
+			slog.Info("no floors with detecting cameras yet; waiting (run tools/seed)")
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return nil, nil
 		case <-time.After(5 * time.Second):
 		}
 	}
 }
 
-func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, error) {
+func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Floor, map[string]detectTarget, error) {
+	targets := map[string]detectTarget{}
 	ids := []string{o.floor}
 	if o.floor == "" {
 		var err error
 		if ids, err = st.ListFloorIDs(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var out []*pipeline.Floor
 	for i, id := range ids {
 		fl, err := st.GetFloor(ctx, id)
 		if err != nil {
-			return nil, fmt.Errorf("floor %s: %w", id, err)
+			return nil, nil, fmt.Errorf("floor %s: %w", id, err)
 		}
 		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, Grid: fl.Grid()}
 		for _, z := range fl.Zones {
@@ -159,35 +250,43 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 		for _, c := range fl.Cameras {
 			spec.Cameras = append(spec.Cameras, pipeline.CameraSpec{
 				ID: c.ID, H: c.Homography, Pos: c.Position, FOV: c.FOVPolygons(), MaxRange: c.MaxRangeM,
-				ImageW: c.ImageW, ImageH: c.ImageH, Pose: c.Pose, Simulated: c.Simulated,
+				ImageW: c.ImageW, ImageH: c.ImageH, Pose: c.Pose, Simulated: c.Simulated, ROI: c.ROI,
+				RealDetector: o.realDetect && !c.Simulated && c.StreamURL != "",
 			})
-		}
-		if len(spec.Zones) == 0 {
-			continue
 		}
 		f, err := pipeline.NewSimFloor(spec, o.seed+int64(i)*1000, o.scale, sim.DefaultNoise())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(f.Skipped) > 0 {
-			slog.Warn("cameras without a detector in M0 (real RTSP arrives in M1)", "floor", id, "cameras", f.Skipped)
+			slog.Info("cameras without a detector (health only)", "floor", id, "cameras", f.Skipped)
 		}
-		if len(f.Cameras) == 0 {
+		if len(f.Cameras) == 0 && len(f.Real) == 0 {
 			continue
 		}
-		slog.Info("floor ready", "floor", id, "cameras", len(f.Cameras), "owned_cells", f.Own.CoveredCells())
+		for _, c := range fl.Cameras {
+			if cam, ok := f.Real[c.ID]; ok {
+				targets[c.ID] = detectTarget{siteID: fl.SiteID, floorID: fl.ID, cam: cam, imageW: c.ImageW, imageH: c.ImageH, fps: c.AnalyticsFPS}
+			}
+		}
+		slog.Info("floor ready", "floor", id, "simulated", len(f.Cameras), "real", len(f.Real), "owned_cells", f.Own.CoveredCells())
 		out = append(out, f)
 	}
-	return out, nil
+	return out, targets, nil
 }
 
-func publish(ctx context.Context, js jetstream.JetStream, batches []events.DetectionBatch) (owned int, err error) {
+// eventMsg wraps an encoded event with its Content-Type header. REQ-007-3
+func eventMsg(subject string, data []byte, f events.Format) *nats.Msg {
+	return &nats.Msg{Subject: subject, Data: data, Header: nats.Header{events.HeaderContentType: {f.ContentType()}}}
+}
+
+func publish(ctx context.Context, js jetstream.JetStream, f events.Format, batches []events.DetectionBatch) (owned int, err error) {
 	for _, b := range batches {
-		data, err := json.Marshal(b)
+		data, err := events.EncodeBatch(b, f)
 		if err != nil {
 			return owned, err
 		}
-		if _, err := js.PublishAsync(events.DetectionSubject(b.SiteID, b.FloorID, b.CameraID), data); err != nil {
+		if _, err := js.PublishMsgAsync(eventMsg(events.DetectionSubject(b.SiteID, b.FloorID, b.CameraID), data, f)); err != nil {
 			return owned, err
 		}
 		for _, d := range b.Detections {
@@ -235,7 +334,7 @@ func runLive(ctx context.Context, js jetstream.JetStream, f *pipeline.Floor, o o
 				slog.Error("tick", "floor", f.FloorID, "err", err)
 				continue
 			}
-			n, err := publish(ctx, js, batches)
+			n, err := publish(ctx, js, o.format, batches)
 			if err != nil {
 				slog.Error("publish", "floor", f.FloorID, "err", err)
 				continue
@@ -266,7 +365,7 @@ func runReplay(ctx context.Context, st *store.Store, js jetstream.JetStream, f *
 		if err != nil {
 			return err
 		}
-		if _, err := publish(ctx, js, batches); err != nil {
+		if _, err := publish(ctx, js, o.format, batches); err != nil {
 			return err
 		}
 		if !t.Before(nextProgress) {
@@ -284,9 +383,12 @@ func runReplay(ctx context.Context, st *store.Store, js jetstream.JetStream, f *
 	case <-time.After(30 * time.Second):
 		return fmt.Errorf("timed out waiting for publish acks")
 	}
-	ctl, _ := json.Marshal(events.Control{V: events.SchemaVersion, Kind: events.ControlJobEnd, SiteID: f.SiteID,
-		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli()})
-	if _, err := js.Publish(ctx, events.ControlSubject(f.SiteID, f.FloorID), ctl); err != nil {
+	ctl, err := events.EncodeControl(events.Control{V: events.SchemaVersion, Kind: events.ControlJobEnd, SiteID: f.SiteID,
+		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli()}, o.format)
+	if err != nil {
+		return err
+	}
+	if _, err := js.PublishMsg(ctx, eventMsg(events.ControlSubject(f.SiteID, f.FloorID), ctl, o.format)); err != nil {
 		return err
 	}
 	_ = st.SetJobProgress(ctx, jobID, 1, "aggregating")

@@ -9,6 +9,11 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Context:** The plan specifies protobuf/buf for event contracts. The dev machine has no `protoc`/`buf`. M0 needs to move fast.
 - **Decision:** Events are Go structs in `internal/events`, serialised as JSON with a `v` schema version field. Subjects are defined only in that package.
 - **Consequences:** Messages are about 3–5× larger. This is fine at M0 volumes. Migrating means swapping the codec in one package (SPEC-007).
+- **Update 2026-12-07 (SPEC-007, M1.1):**
+  - Implemented. Detection and control events are protobuf with integer fixed-point coordinates, sent with header `Content-Type: application/x-protobuf`.
+  - A typical batch is 28% of the JSON size.
+  - Consumers still accept JSON. `LiveFrame` stays JSON.
+  - `buf` and `protoc-gen-go` run in Docker through `scripts/gen-proto.sh`.
 
 ## ADR-002: Server-Sent Events for live push in M0
 - **Date:** 2026-12-07 · **Status:** Accepted
@@ -51,3 +56,116 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
 - **Context:** With limits retention, every detection batch stayed on disk for 24 h after it had been aggregated. An 8 h replay wrote 6.9 GB, and JetStream publish acks stalled.
 - **Decision:** `InterestPolicy`. A message is deleted once every consumer (today: the durable `aggregator`) has acked it. The 24 h / 4 GiB caps stay as safety limits. Raw detections are not an archive: the archive is the video recording (plan §6.4) plus the aggregates.
 - **Consequences:** The stream holds only the unprocessed backlog (0 B at steady state). A durable consumer still buffers through aggregator downtime. A new consumer (e.g. an alert engine) sees only messages published after it was created. A stream created with another policy must be deleted once (README).
+
+## ADR-009: MediaMTX as the per-site RTSP relay, configured through its API
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-009)
+- **Context:** IP cameras accept only a few RTSP sessions, and analytics, recording and live view all need the stream (plan §6.4).
+- **Decision:** One MediaMTX per edge site. Each camera is one path named after its camera ID. Paths are created and updated through the MediaMTX control API (`/v3/config/paths/*`) by an idempotent reconcile loop (`internal/relay`). They are not written into a static config file. Consumers always read `rtsp://<relay>:8554/<camera-id>`.
+- **Consequences:** Adding a camera takes effect without a restart. The relay is the single place that holds camera credentials at runtime. MediaMTX recording (M2) attaches to the same paths.
+
+## ADR-010: Open MediaMTX API inside the compose network (dev only)
+- **Date:** 2026-12-07 · **Status:** Accepted for dev; **must be replaced before any deployment**
+- **Context:** By default, MediaMTX allows the control API from localhost only. The api-gateway reaches it from another container.
+- **Decision:** In `deploy/mediamtx/mediamtx.yml` (dev), `authInternalUsers` grants `any` user publish/read/playback/api. Ports 8554 and 9997 are published only for local debugging.
+- **Consequences:** Anyone on the dev host network can reconfigure the relay and read the streams. The M2 hardening task: a dedicated API user/password from a secret, read-only users per consumer, and no host port for :9997.
+- **Update 2026-12-07 (SPEC-008):**
+  - Read access is now per path: `any` may read `testcam` and `~^cam/`. The synthetic `securecam` needs the dev-only user `camuser`.
+  - MediaMTX v1.22 redacts source credentials in `/v3/config/paths` responses (`rtsp://<redacted>:<redacted>@…`), so the API does not leak camera passwords. Relay sync compensates for the redaction (it remembers the source it last applied).
+
+## ADR-011: Camera credentials encrypted at rest with AES-256-GCM (env key)
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-008), interim until Vault/KMS (M2)
+- **Context:** The relay needs camera usernames and passwords. Plaintext in `cameras.stream_url` would leak through API responses, logs and backups.
+- **Decision:** A `camera_secrets` table holds AES-256-GCM ciphertext. The key comes from `CV_SECRET_KEY` (base64, 32 bytes), and the camera ID is bound as additional authenticated data. Without a key, credentials are refused rather than stored in plaintext. `stream_url` must not contain user info.
+- **Consequences:** Rotating the key needs a re-encryption tool (M2). A DB dump alone does not reveal credentials. The decrypted URL exists in memory and in the MediaMTX runtime config (ADR-010 scope).
+
+## ADR-012: Person detector is DEIM D-FINE-S (Apache-2.0, COCO weights), with D-FINE-N as the light fallback
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D1 in SPEC-010; the user accepted the recommendation and asked for a lightweight model)
+- **Context:**
+  - The product is closed-source. Ultralytics YOLOv8/11 is AGPL-3.0.
+  - CCTV person detection needs good small-object and crowd recall at 720p sub-stream resolution, at about 5 fps on many cameras per GPU.
+  - Candidates checked on 2026-12-07 (READMEs of the official repos):
+
+    | Model | Licence | Params | COCO AP | T4 latency (TRT FP16) |
+    |---|---|---|---|---|
+    | DEIM D-FINE-S | Apache-2.0 | 10M | 49.0 | 3.49 ms |
+    | D-FINE-N | Apache-2.0 | 4M | 42.8 | 2.12 ms |
+    | DEIMv2-S | custom "DEIMv2 License" (commercial terms on request); backbone distilled from DINOv3 | 9.7M | 50.9 | 5.78 ms |
+    | YOLOX-s | Apache-2.0 | 9M | 40.5 | n/a |
+    | RT-DETR-R18 | Apache-2.0 | 20M | 46.5 | n/a |
+- **Decision:**
+  - Use **DEIM D-FINE-S** with **COCO-only** pretrained weights, keeping class 0 (person).
+  - **D-FINE-N** is the fallback for CPU (dev functional tests) and for Jetson-class edge nodes.
+  - Export with the repos' `tools/deployment/export_onnx.py`, then build TensorRT FP16 engines with `trtexec` and serve them from Triton.
+  - The model is a DETR, so its output is NMS-free (top-k queries). Go post-processing is a score threshold plus class filter, with no NMS.
+- **Rejected:**
+  - Ultralytics YOLO: AGPL.
+  - DEIMv2: not Apache. Its weights inherit DINOv3 terms.
+  - Objects365-pretrained checkpoints (`*_obj365`, `*_obj2coco`): the D-FINE README warns they carry Objects365 dataset terms.
+  - Off-the-shelf CrowdHuman/MOT-trained person weights: those datasets are licensed for non-commercial use.
+- **Consequences:**
+  - The 300-query DETR decoder caps detections per frame at 300, far above one camera's crowd.
+  - Accuracy on overhead CCTV angles must be measured on campus footage (SPEC-011). Fine-tuning uses our own labelled footage (plan §7.4), never non-commercial datasets.
+  - Before production, read the repos' LICENSE files and record the exact checkpoint hashes here.
+  - **Artifacts used (2026-12-07):**
+    - D-FINE repo commit `956d1709314c2c6a4df6f34de232054578a7449f`.
+    - `dfine_s_coco.pth` from the D-FINE `dfinev1.0` release: sha256 `48a6c8cc43eb57186843f752e2e8461ddd3326e0d3c575e71e6e960844683e89`.
+    - Exported `model.onnx` (opset 16, TorchScript exporter, dynamic batch): sha256 `e44a19d026ad66f2fbf883da2dab05fe4f04069b1a12a81a9701d88596a97ec8`. Re-exporting can change this hash; the checkpoint hash is the one that matters.
+    - The DEIM-trained D-FINE-S checkpoint (49.0 AP) is not used yet. The D-FINE release checkpoint (48.5 AP) has the same architecture and export path. Switching is a weights swap, to be decided in SPEC-011 by accuracy on campus footage.
+
+## ADR-013: Pilot inference hardware is an NVIDIA L4 server; Jetson Orin for remote buildings later
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D2 in SPEC-010)
+- **Context:**
+  - Cameras connect directly with no NVR, so streams converge on the campus network anyway.
+  - Plan §15 estimates 40–80 streams at 5 fps per L4, against 8–40 per Jetson Orin.
+- **Decision:**
+  - The pilot uses one rack server with an **NVIDIA L4** (24 GB, 72 W, NVDEC/NVENC, FP8/INT8) running Triton and the vision-workers.
+  - Jetson Orin NX/AGX is reserved for buildings whose uplink cannot carry their streams, using D-FINE-N.
+  - Dev and CI have no GPU. Triton runs the ONNX model on its CPU backend for functional tests only, and no performance is measured there.
+- **Consequences:** SPEC-011 benchmarks on an L4. The worker must also run with CPU decode and CPU Triton so the whole pipeline is testable without a GPU.
+
+## ADR-014: Video decode with go-astiav (FFmpeg 7, cgo) in `internal/decode`
+- **Date:** 2026-12-07 · **Status:** Accepted (decision D3 in SPEC-010). This supersedes plan §3's GStreamer-first suggestion.
+- **Context:**
+  - SPEC-009 already delivers depacketised H.264/H.265 access units from gortsplib. The decoder only has to decode, not demux or network.
+  - GStreamer (`go-gst`) brings a large plugin runtime and pipeline strings.
+  - FFmpeg is a single dependency with NVDEC through `hwaccel cuda`.
+- **Decision:**
+  - Use `github.com/asticode/go-astiav` against FFmpeg 7. cgo is confined to `internal/decode` (CLAUDE.md conventions).
+  - Frame skipping happens before decode where the GOP allows. Otherwise frames are decoded and dropped after decode.
+  - Builds use a separate cgo image (Debian + FFmpeg dev libraries). The existing static distroless images stay for the services that do not decode.
+- **Consequences:**
+  - vision-worker gets its own Dockerfile stage with FFmpeg shared libraries, so the image is larger.
+  - DeepStream remains the scale-out option (plan §3 note) behind the same `Detector` interface.
+
+## ADR-015: OpenVINO Model Server in dev, Triton in production, via the KServe v2 gRPC protocol
+- **Date:** 2026-12-07 · **Status:** Accepted (the user chose it). This amends ADR-013's "Triton on CPU in dev".
+- **Context:**
+  - The official Triton container (`nvcr.io/nvidia/tritonserver:*-py3`) is several GB compressed. It is built for GPUs, and the dev host has none.
+  - OpenVINO Model Server (`openvino/model_server`, about 215 MB) serves ONNX on CPU. It implements the same KServe v2 / Open Inference Protocol gRPC API (`inference.GRPCInferenceService`) as Triton.
+- **Decision:**
+  - The Go client (`internal/infer`) is written against the vendored KServe v2 proto (`api/third_party/kserve`, Apache-2.0, unmodified).
+  - Dev runs OVMS `2026.0` on the compose service `inference:9000`. Production runs Triton on the L4.
+  - Both read the same model repository (`models/person_detector/{config.pbtxt,1/model.onnx}`). `config.pbtxt` is Triton's and OVMS ignores it.
+- **Consequences:**
+  - Dev measures function, not performance. Latency and throughput are measured on Triton/TensorRT on an L4 (SPEC-011).
+  - The two servers differ in features the client does not use: Triton's dynamic batching and CUDA shared memory. The client sends one frame per request and relies on server-side dynamic batching in production.
+  - A CI job against Triton (CPU build) is an M2 task, to catch protocol drift.
+
+## ADR-016: Calibration snapshots come from the relay through the vision-worker; the worker reloads camera changes live
+- **Date:** 2026-12-07 · **Status:** Accepted (SPEC-012 D1–D4)
+- **Context:**
+  - The calibration studio needs a still image in the same pixel space as the homography: the analytics stream scaled to the camera's calibrated `image_w × image_h`.
+  - The api-gateway is a static, cgo-free binary. Only the vision-worker image has FFmpeg (ADR-014), and it already reads every camera from the relay (ADR-009).
+  - ONVIF `GetSnapshotUri` returns the main profile's resolution, often a different aspect ratio from the analytics sub-stream. Using it would require storing each device's ONVIF address and credentials, which SPEC-008 deliberately avoids.
+  - Until now the worker loaded cameras only at start-up, so calibrations and new cameras did not reach analytics until a restart.
+- **Decision:**
+  - The gateway asks for a snapshot over NATS request-reply on `snap.<camera-id>`. Only the runner ingesting that camera subscribes, so with several workers exactly one answers, and "no responders" means nobody ingests the camera. The runner decodes until it has a picture (starting a decoder on demand for health-only cameras), scales it to the requested size and replies with a JPEG. Nothing is stored.
+  - Simulated cameras get a synthetic render from their true pose, drawn by the gateway in pure Go.
+  - `POST /v1/cameras/{id}/calibration?dry_run=true` returns the fit without storing it.
+  - The plan's RANSAC fit (§8.2) is replaced by explicit outlier hints in the studio. The fit returns, for each pair, the RMS of the other pairs fitted without it (`without_rms_m`). A pair whose removal makes the rest fit is flagged with that RMS. The installer picks every point, so removing a bad one is quick and explicit; RANSAC would silently discard points.
+  - The worker polls a camera-configuration fingerprint (count and latest `updated_at`) every 15 s. When it changes, the worker rebuilds the floors and restarts the detecting cameras whose pipeline changed.
+- **Consequences:**
+  - A snapshot costs one key-frame interval of decoding on a health-only camera (typically 1–4 s).
+  - NATS's default 1 MB message limit bounds the JPEG. The worker lowers the JPEG quality until the image fits.
+  - Rebuilding a floor restarts its trackers and the simulated world (dev only). Track IDs of the affected cameras restart after a calibration change. Tracks are anonymous and per-camera, so the aggregator does not notice.
+  - The snapshot endpoint exposes camera images. It needs authentication and audit logging with the rest of the API in M2.

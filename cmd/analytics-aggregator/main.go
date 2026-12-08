@@ -115,8 +115,9 @@ func (a *aggregator) emit(closed []aggregate.Closed, cellM float64) {
 
 func (a *aggregator) handle(ctx context.Context, msg jetstream.Msg) {
 	if events.IsControl(msg.Subject()) {
-		var c events.Control
-		if err := json.Unmarshal(msg.Data(), &c); err != nil || c.Kind != events.ControlJobEnd {
+		// REQ-007-3: decode by Content-Type header; no header means legacy JSON.
+		c, err := events.DecodeControl(msg.Headers().Get(events.HeaderContentType), msg.Data())
+		if err != nil || c.Kind != events.ControlJobEnd {
 			return
 		}
 		key := c.FloorID + "|" + c.JobID
@@ -136,8 +137,8 @@ func (a *aggregator) handle(ctx context.Context, msg jetstream.Msg) {
 		slog.Info("job aggregated", "job", c.JobID, "floor", c.FloorID)
 		return
 	}
-	var b events.DetectionBatch
-	if err := json.Unmarshal(msg.Data(), &b); err != nil {
+	b, err := events.DecodeBatch(msg.Headers().Get(events.HeaderContentType), msg.Data())
+	if err != nil {
 		slog.Warn("bad detection batch", "subject", msg.Subject(), "err", err)
 		return
 	}

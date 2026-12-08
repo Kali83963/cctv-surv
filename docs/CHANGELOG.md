@@ -5,6 +5,148 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-07: M1.1 Protobuf event contracts (SPEC-007)
+
+#### Added
+- `api/proto/campusvision/events/v1/events.proto`: `DetectionBatch`, `Detection` (fixed-point integer coordinates), `Control` (with a `ControlKind` enum). Also `buf.yaml` (STANDARD lint), `buf.gen.yaml`, and `scripts/gen-proto.sh`, which runs pinned buf and protoc-gen-go in Docker. Generated code is in `internal/gen/eventsv1` (REQ-007-1).
+- `internal/events/codec.go`: `EncodeBatch/DecodeBatch` and `EncodeControl/DecodeControl`. The domain structs are unchanged (REQ-007-2).
+- vision-worker `-event-format proto|json` (env `EVENT_FORMAT`).
+- Tests: `TestBatchRoundTrip`, `TestControlRoundTrip`, `TestProtobufSmallerThanJSON` (28%), `TestDecodeAcceptsLegacyJSON`.
+
+#### Changed
+- The vision-worker publishes protobuf with NATS header `Content-Type: application/x-protobuf`. The aggregator decodes by header and still accepts JSON (REQ-007-3). `LiveFrame` stays JSON (REQ-007-5).
+- ADR-001 is updated, and CLAUDE.md conventions now point to the proto file.
+
+#### Verified
+- Docker: gofmt, vet and buf lint clean; all tests pass with `-race`.
+- Full stack:
+  - Live totals still match ground truth.
+  - A JSON replay and a protobuf replay of the same hour (seed 42) produced byte-identical analytics.
+  - Replay throughput rose from 98× to 141× real time (REQ-007-4).
+
+### 2026-12-07: M1.2 ONVIF onboarding and encrypted camera credentials (SPEC-008); detector decisions
+
+#### Decided
+- **D1:** person detector DEIM D-FINE-S, Apache-2.0 with COCO-only weights (10M params, 49.0 COCO AP, 3.49 ms on a T4). D-FINE-N (4M) is the CPU/Jetson fallback. DEIMv2 (custom licence, DINOv3-derived), Objects365 checkpoints and CrowdHuman/MOT-trained weights are rejected on licence grounds (ADR-012).
+- **D2:** an NVIDIA L4 server for the pilot; CPU Triton for dev functional tests (ADR-013).
+- **D3:** go-astiav / FFmpeg 7 for decoding, in a separate cgo image (ADR-014).
+- SPEC-010 r2 is approved: DETR top-k post-processing replaces NMS.
+
+#### Added
+- **`internal/onvif`:**
+  - SOAP 1.2 client with WS-Security PasswordDigest and device clock-offset correction (REQ-008-2).
+  - Device probe: device info, capabilities, profiles, stream and snapshot URIs, and main/analytics recommendation (REQ-008-3).
+  - WS-Discovery probe and parser with dedupe (REQ-008-1).
+- **`internal/secrets`:** AES-256-GCM camera credentials keyed by `CV_SECRET_KEY`, with the camera ID as additional authenticated data. Migration `0004_camera_secrets` (REQ-008-5, ADR-011).
+- **`POST /v1/onvif/probe`** (401 / 422 / 502 mapping) and **`POST /v1/onvif/discover`** (REQ-008-4).
+- **`POST /v1/cameras`:**
+  - accepts write-only `username`/`password` and `clear_credentials`
+  - responses carry `has_credentials`
+  - relay sync injects decrypted credentials into the source URL (REQ-008-5)
+- **Dev MediaMTX:** a credential-protected synthetic camera `securecam`, with per-path read permissions (ADR-010 update).
+- Tests:
+  - `onvif`: `TestPasswordDigest`, `TestProbeAgainstFakeDevice`, `TestClockOffsetApplied`, `TestProbeWrongPassword`, `TestDeviceURL`, `TestParseProbeMatches`, `TestRecommendFallsBackToMain`
+  - `secrets`: `TestSealOpen`, `TestNoKeyRejects`
+  - `mapsvc`: `TestStreamURLWithUserInfoRejected`, `TestCredentialsWithoutKeyRejected`
+  - `relay`: `TestSyncWithRedactedCredentials`
+
+#### Changed
+- `stream_url` must be `rtsp(s)://` without user info (REQ-008-5).
+
+#### Fixed
+- Relay sync re-patched credentialed paths every 30 s, because MediaMTX redacts credentials when listing. Sync now remembers the applied source.
+
+#### Verified
+- Docker: gofmt and vet clean, all tests pass with `-race`.
+- Full stack: the credentialed camera streams through the relay. Wrong and corrected passwords behave as expected. No secrets appear in API responses, logs or the DB. See the SPEC-008 implementation notes for details and known gaps (relay 401 shown as 404, probe SSRF before auth).
+
+### 2026-12-07: M1.3 RTSP relay, source and camera health (SPEC-009)
+
+#### Added
+- **MediaMTX relay** in `compose.yaml` (`deploy/mediamtx/mediamtx.yml`), with RTSP on :8554, the API on :9997, and a synthetic `testcam` path (1280×720, 15 fps H.264) (REQ-009-1, ADR-009, ADR-010).
+- **`internal/relay`:** sync from the camera registry to MediaMTX paths `cam/<camera-id>` (add, patch, delete; unmanaged paths untouched; idempotent). The api-gateway runs it at start-up, after each camera upsert, and every 30 s. Errors never include the source URL (REQ-009-2, REQ-008-5).
+- **`internal/source`:**
+  - `Source`/`Frame` and the gortsplib v5 RTSP/TCP client for H.264 and H.265, with wall-clock PTS (RTCP NTP, else arrival plus RTP offset).
+  - Waits for a random-access unit, then prepends SDP parameter sets.
+  - Backoff from 1 s doubling to 30 s, a 5 s stall watchdog, and health statistics (REQ-009-3/4/5).
+- **Camera health:**
+  - Migration `0003_camera_health`. The vision-worker writes health every 5 s.
+  - `GET /v1/floors/{id}` and `GET /v1/cameras/{id}` include `health`. A report older than 15 s is shown as `offline`.
+  - The UI shows a status marker (● Online / ▲ Connecting / ■ Offline, reserved colours plus shape and label) on the map, in the camera list and in the tooltip, refreshed every 5 s (REQ-009-5).
+- **Vision-worker ingest** of every non-simulated camera with a `stream_url`, through the relay (REQ-009-6).
+- Tests:
+  - `relay`: `TestSyncAddsPatchesDeletes`, `TestSyncErrorDoesNotLeakSource`
+  - `source`: `TestBackoff`, `TestH264Resolution`, `TestWithParams`, `TestHealthSnapshot`, `TestRunRetriesUntilCancelled`
+  - `pipeline`: `TestIngestOnlyCameraOwnsNothing`
+
+#### Changed
+- Grid ownership counts only cameras that produce detections (REQ-009-7).
+- Camera IDs must match `[A-Za-z0-9_-]{1,64}` (REQ-009-2).
+- New specs: SPEC-007, SPEC-008 and SPEC-009 approved; SPEC-010, SPEC-011 and SPEC-012 drafted. New ADRs: ADR-009 (MediaMTX relay), ADR-010 (dev relay API open), ADR-011 (AES-GCM camera secrets).
+
+#### Verified
+- Docker: gofmt and vet clean, all tests pass with `-race`.
+- Full stack: `cam-testcam` online at 15 fps, 1280×720, h264. It recovered from a MediaMTX restart without restarting the worker, and the UI was checked in Chrome. See the SPEC-009 implementation notes.
+
+### 2026-12-07: M1.6 Calibration studio (SPEC-012)
+
+#### Decided
+- ADR-016:
+  - Calibration snapshots are grabbed from the relay by the vision-worker over NATS request-reply (`snap.<camera>`); simulated cameras get a synthetic render.
+  - Fits can be dry runs.
+  - Outlier hints replace RANSAC.
+  - The worker reloads camera changes live.
+
+#### Added
+- `GET /v1/cameras/{id}/snapshot`: a JPEG at the calibrated image size, with `X-Source-Size` and `X-Captured-At`. 409, 503 and 504 for a camera without a stream, no worker and no picture (REQ-012-1).
+- `internal/render`: synthetic snapshots for simulated cameras (floor grid, zones, 2.5 m walls, wall-end markers).
+- `decode.Decoder.Snapshot`: scales the newest decoded picture to any size with its own scaler. Worker runners subscribe to their camera's snapshot subject; health-only cameras decode on demand.
+- `POST /v1/cameras/{id}/calibration?dry_run=true`, plus `fov` (clipped GeoJSON) and `without_rms_m` in the result (REQ-012-2).
+- `PUT /v1/cameras/{id}/roi` and migration `0005_camera_roi`. The ROI shrinks the FOV (`geo.FieldOfViewROI` clips the region to the ground-visible half-plane) and filters detections by foot point before tracking. It is cleared when the image size changes (REQ-012-3). Cameras now return `roi` and `calibration_points`.
+- `web/calibrate.html` with `calibrate.js`, the studio:
+  - Snapshot and floor plan side by side; add, move and delete point pairs.
+  - Live RMS with a status label, per-pair errors and an outlier hint.
+  - Reprojected 1 m grid on the snapshot and the fitted FOV on the plan.
+  - ROI tool; save with coverage before and after (REQ-012-2..4).
+  - The map's camera list links to it.
+- The vision-worker polls a camera-configuration fingerprint every 15 s and rebuilds floors and detecting cameras on change, with no restart (REQ-012-5). This also closes the SPEC-009/010 gap where a new camera joined only after a restart.
+- Tests: `TestFieldOfViewROI`, `TestDryRunDoesNotStore`, `TestValidateROI`, `TestWithoutRMSIsolatesOutlier`, `TestROIFiltersDetections`, `TestSyntheticSnapshotDrawsFloor`, `TestSnapshotErrors`, `TestSnapshot` (`-tags ffmpeg`).
+
+#### Changed
+- `geo.FieldOfView` clips the image to the horizon exactly instead of dropping samples above it, so footprints reach the range limit along the horizon.
+- `mapsvc.Service` depends on a narrow `Store` interface (`*store.Store` implements it).
+- `vision-worker` merges detection and snapshots into one frame loop per camera.
+
+#### Verified
+- Docker: gofmt and vet clean; all tests pass with `-race`, and with `-tags ffmpeg`.
+- Chrome: calibrating `cam-entrance` against its synthetic snapshot (8 clicked pairs) gave ±0.03 m RMS and matched the pose homography within 4.4 cm. A 5 m outlier was flagged alone.
+- An ROI cut the camera's owned cells from 238 to 114 (coverage 85.2% → 84.9%), and the worker reloaded within 15 s.
+- Snapshots work from a detecting camera, from health-only cameras (0.46–1.16 s), and return 503 with no worker.
+
+### 2026-12-07: M1.4 Decode and person detector on real streams (SPEC-010)
+
+#### Decided
+- ADR-015: the dev inference server is OpenVINO Model Server 2026.0 on CPU and production is Triton (ADR-013). Both speak the KServe v2 / Open Inference Protocol gRPC API, so the Go client is the same.
+- SPEC-010 r3: real cameras push frames through `Camera.Observe`. The checkpoint is D-FINE-S COCO from the official D-FINE release.
+
+#### Added
+- `internal/decode` (cgo, build tag `ffmpeg`): go-astiav v0.39.0 on FFmpeg 7.1 decodes H.264/H.265 access units with slice threads and scales the sampled frames to RGB24 at the model size. Without the tag, a stub returns `ErrUnavailable`. `Sampler` limits conversion to the analytics fps (REQ-010-1).
+- `internal/infer`: KServe v2 gRPC client. The proto is vendored in `api/third_party/kserve` and generated into `internal/gen/inferencepb`. The client preprocesses to FP32 CHW, accepts raw or typed output contents, and filters to person with score ≥ threshold, clamping boxes to the image; there is no NMS (REQ-010-2).
+- `pipeline.Camera.Observe` and `pipeline.Batch` (push path), plus `CameraSpec.RealDetector` (REQ-010-3).
+- vision-worker: with `INFER_URL`, every non-simulated camera with a stream on a loaded floor runs decode → infer → track → project → publish. Only the newest frame waits for inference. A `detect` stats line is logged every 10 s.
+- `scripts/export-model.sh` exports the pinned D-FINE commit and the D-FINE-S COCO checkpoint to `models/person_detector/1/model.onnx` (gitignored). `models/person_detector/config.pbtxt` configures Triton.
+- Compose: an `inference` service (OVMS); the vision-worker is built from the cgo `vision-worker` Dockerfile target (Debian trixie with FFmpeg 7.1 runtime libraries). A MediaMTX `pedcam` path loops OpenCV's `vtest.avi` from the `clips` volume (REQ-010-4).
+- Tests: `TestDecodeH264ToRGB` and `TestUnsupportedCodec` (`-tags ffmpeg`), `TestSamplerKeepsTargetRate`, `TestAnnexB`, `TestDetectAgainstFakeServer`, `TestDetectRejectsWrongSize`, `TestFilterClampsToImage`, `TestRealDetectorCameraObserves`.
+
+#### Verified
+- Docker: gofmt and vet clean. All tests pass with `-race`, and with `-tags ffmpeg` in the `gobuild-ffmpeg` toolchain image.
+- OVMS loads the exported model with a dynamic batch axis: `images` FP32 [N,3,640,640] and `orig_target_sizes` INT64 [N,2] in; `labels`, `boxes` and `scores` (300 queries) out.
+- Full stack, `cam-pedcam` (REQ-010-4):
+  - 4.5–8 persons per frame. The two test-pattern cameras show 0.
+  - In 20 s on the bus: 45 protobuf batches, 141 detections, all owned, with world coordinates. 14 tracks, 8 of them seen in 10 or more frames.
+  - Mean capture-to-bus lag is 560 ms, and the aggregator's late-drop counter did not rise.
+- CPU numbers (OVMS, 1 infer request, 3 cameras sharing it): about 0.4 s per inference and about 2.4 inferred fps per camera at a 5 fps sampled rate. The rest are dropped as stale, by design.
+
 ### 2026-12-07: M0 verified (build, tests, end-to-end integration)
 
 Verified in Docker (the Go toolchain is blocked on the Windows host): `gofmt` clean, `go vet` clean, **30/30 tests pass with `-race`**. The counting-accuracy gate measures **7.8% MAE** against simulated ground truth (gate 15%, REQ-004-7). Full stack via `docker compose --profile app up --build`:

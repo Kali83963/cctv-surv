@@ -40,5 +40,5 @@ On this Windows host the Go compiler is blocked by Smart App Control. Build and 
 ## Conventions
 
 - Map coordinates are **metres in a per-floor local frame** (SRID 0 in PostGIS). The homography maps image pixels to floor metres.
-- Event payloads are versioned JSON (`v` field) in `internal/events`. Protobuf is planned (ADR-001).
+- Event contracts live in `api/proto/campusvision/events/v1/events.proto`. After editing them, regenerate with `scripts/gen-proto.sh` in Docker (README). Only `internal/events/codec.go` touches the generated `internal/gen/eventsv1` code. The rest of the code uses the domain structs. On the wire, events are protobuf and consumers still accept JSON (SPEC-007).
 - Keep cgo out of every package except future `internal/decode` and `internal/infer`.

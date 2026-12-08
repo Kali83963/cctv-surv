@@ -23,6 +23,22 @@ services:
     ports: ["4222:4222", "8222:8222"]
     volumes: [natsdata:/data]
 
+  # RTSP relay (SPEC-009, ADR-009): pulls each camera once; analytics and later recording read from it.
+  mediamtx:
+    image: bluenviron/mediamtx:1-ffmpeg
+    volumes: ["./deploy/mediamtx/mediamtx.yml:/mediamtx.yml:ro", "clips:/clips:ro"]
+    ports: ["8554:8554", "9997:9997"]
+
+  # Person detector over the KServe v2 gRPC API (SPEC-010). Dev: OpenVINO Model Server on CPU
+  # (ADR-015); production: Triton on the L4 (ADR-013), same protocol and model repository.
+  # Needs models/person_detector/1/model.onnx (scripts/export-model.sh).
+  inference:
+    image: openvino/model_server:2026.0
+    command: ["--model_name", "person_detector", "--model_path", "/models/person_detector",
+              "--port", "9000", "--rest_port", "8000", "--log_level", "INFO"]
+    volumes: ["./models:/models:ro"]
+    ports: ["9000:9000"]
+
   # ---- application services (profile "app") ----
   api-gateway:
     profiles: [app]
@@ -31,8 +47,16 @@ services:
       DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
       SEED_FILE: /deploy/seed/demo-campus.json
       NATS_URL: nats://nats:4222
+      # Camera credential key (ADR-011). This default is a public DEV-ONLY key: set CV_SECRET_KEY
+      # in the environment for any real deployment (openssl rand -base64 32).
+      CV_SECRET_KEY: ${CV_SECRET_KEY:-+rKUeZVhgKa0hmjyTKBS+/j3VofV/AsjtFcL6rvXK10=}
+      RELAY_API_URL: http://mediamtx:9997
+      RELAY_RTSP_URL: rtsp://mediamtx:8554
     ports: ["8080:8080"]
-    depends_on: { postgres: { condition: service_healthy }, nats: { condition: service_started } }
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_started }
+      mediamtx: { condition: service_started }
 
   analytics-aggregator:
     profiles: [app]
@@ -42,10 +66,13 @@ services:
 
   vision-worker:
     profiles: [app]
-    build: { context: ., args: { SERVICE: vision-worker } }
-    environment: *appenv
-    depends_on: [analytics-aggregator]
+    build: { context: ., target: vision-worker } # cgo + FFmpeg image (ADR-014)
+    environment:
+      <<: *appenv
+      INFER_URL: inference:9000 # real-camera detection (SPEC-010); "off" for health only
+    depends_on: [analytics-aggregator, inference]
 
 volumes:
   pgdata: {}
   natsdata: {}
+  clips: {} # test footage for synthetic cameras (README: "Pedestrian test camera"); never committed

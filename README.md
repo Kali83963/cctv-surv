@@ -22,7 +22,7 @@ The camera simulator stands in for real cameras and GPU inference (ADR-004). Eve
 Requirements: Docker, Go 1.26+.
 
 ```bash
-docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222
+docker compose up -d                       # TimescaleDB+PostGIS :5433, NATS :4222, MediaMTX relay :8554/:9997
 go run ./tools/seed                        # migrations + demo campus (1 floor, 5 zones, 6 cameras)
 go run ./cmd/api-gateway                   # http://localhost:8080
 go run ./cmd/analytics-aggregator
@@ -43,15 +43,110 @@ go run ./cmd/vision-worker -replay-from 2026-12-07T08:00:00Z -replay-to 2026-12-
 
 Tests: `go test ./...`. This includes the counting-accuracy gate, REQ-004-7.
 
+## Real cameras through the relay (M1, SPEC-009)
+
+MediaMTX relays every camera that has a `stream_url`: the api-gateway creates the path `cam/<camera-id>` through the relay API, and the vision-worker reads `rtsp://<relay>/cam/<camera-id>`. MediaMTX also publishes a synthetic `testcam` (1280×720, 15 fps H.264), so you can try ingest without hardware:
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-testcam", "floor_id": "library-g", "name": "Test pattern (relay)",
+  "stream_url": "rtsp://mediamtx:8554/testcam", "max_range_m": 15,
+  "pose": {"x": 59, "y": 1, "height_m": 3.5, "yaw_deg": 135, "tilt_deg": 25, "hfov_deg": 90, "image_w": 1280, "image_h": 720}}'
+```
+
+Within 30 s, `GET /v1/cameras/cam-testcam` shows `health.status: "online"` at about 15 fps, and the UI camera list shows a status marker. Without an inference server (`INFER_URL` unset), real cameras report health only and own no grid cells (REQ-009-7). See SPEC-010 below for detection.
+
+| Variable | Service | Default | Purpose |
+|---|---|---|---|
+| `RELAY_API_URL` | api-gateway | `http://localhost:9997` | MediaMTX control API for path sync (`off` disables) |
+| `RELAY_RTSP_URL` | vision-worker | `rtsp://localhost:8554` | Where the worker reads cameras (`off` disables ingest) |
+
+### Camera credentials and ONVIF (SPEC-008)
+
+Never put credentials in `stream_url` (rejected with 400). Send them as fields instead. They are sealed with AES-256-GCM (`CV_SECRET_KEY`, ADR-011), never returned, and only decrypted to build the relay source. The dev stack has a credential-protected synthetic camera:
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-securecam", "floor_id": "library-g", "stream_url": "rtsp://mediamtx:8554/securecam",
+  "username": "camuser", "password": "campass", "max_range_m": 12,
+  "pose": {"x": 1, "y": 1, "height_m": 3.5, "yaw_deg": 45, "tilt_deg": 25, "hfov_deg": 90, "image_w": 640, "image_h": 360}}'
+```
+
+Probe a real camera for its model, profiles and stream URIs (the password is used once and not stored):
+
+```bash
+curl -X POST localhost:8080/v1/onvif/probe -H 'Content-Type: application/json' \
+  -d '{"address": "192.168.1.64", "username": "admin", "password": "..."}'
+```
+
+The response names a `main_profile` and an `analytics_profile`. Register the analytics profile's `stream_uri`, rewritten to an address the relay can reach. `POST /v1/onvif/discover {"timeout_ms": 3000}` needs layer-2 access to the camera network, so it finds nothing inside Docker Desktop. For real deployments, set your own key: `CV_SECRET_KEY=$(openssl rand -base64 32)`.
+
+## Person detection on real streams (SPEC-010)
+
+Real cameras are decoded with FFmpeg (go-astiav, cgo, `-tags ffmpeg`) and run through D-FINE-S (Apache-2.0, COCO weights, ADR-012) on an inference server that speaks the KServe v2 gRPC protocol: OpenVINO Model Server on CPU in dev (ADR-015), Triton on the GPU in production (ADR-013).
+
+1. Export the model once (it downloads the official D-FINE checkpoint and CPU PyTorch into a throwaway container; the ONNX file lands in `models/person_detector/1/`, which is gitignored):
+
+   ```bash
+   docker run --rm --memory 6g -v cv-modelbuild:/work -v "$PWD/models:/models" \
+     -v "$PWD/scripts:/scripts:ro" python:3.11-slim sh /scripts/export-model.sh
+   ```
+
+   Git Bash on Windows needs `MSYS_NO_PATHCONV=1` in front and `$(pwd -W)` instead of `$PWD`. The export needs about 3 GB of RAM. The memory cap makes an overrun kill the container instead of hanging Docker Desktop.
+
+2. `docker compose --profile app up -d --build` starts the `inference` service, and the vision-worker gets `INFER_URL=inference:9000`. Every non-simulated camera with a stream on a loaded floor is then decoded, detected, tracked and published like a simulated one. Its worker log prints `detect` stats every 10 s.
+
+**Pedestrian test camera.** Put OpenCV's sample clip into the `clips` volume (8 MB, official opencv/opencv repo; never committed) and register `pedcam`, which MediaMTX loops on demand:
+
+```bash
+docker run --rm -v campusvision_clips:/clips python:3.11-slim python -c "import urllib.request as u; u.urlretrieve('https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/vtest.avi', '/clips/vtest.avi')"
+```
+
+Then register it (the pose is illustrative: the clip is not of this floor, so map positions show that the chain works, not where those people really are):
+
+```bash
+curl -X POST localhost:8080/v1/cameras -H 'Content-Type: application/json' -d '{
+  "id": "cam-pedcam", "floor_id": "library-g", "name": "Pedestrian clip (relay)",
+  "stream_url": "rtsp://mediamtx:8554/pedcam", "max_range_m": 25, "analytics_fps": 5,
+  "pose": {"x": 32, "y": 2, "height_m": 6, "yaw_deg": 90, "tilt_deg": 35, "hfov_deg": 60, "image_w": 768, "image_h": 576}}'
+# the vision-worker picks up the new camera within 15 s (SPEC-012 REQ-012-5)
+```
+
+Detection variables (vision-worker): `INFER_URL` (empty or `off` = health only), `INFER_MODEL` (default `person_detector`), `DETECT_MIN_SCORE` (default 0.45).
+
+Decoder tests need FFmpeg headers: `docker build --target gobuild-ffmpeg -t cv-gobuild-ffmpeg .` then run the test command below in `cv-gobuild-ffmpeg` with `go test -tags ffmpeg ./...`.
+
+## Calibration studio (SPEC-012)
+
+Open the map, then **Calibrate** next to a camera (or `http://localhost:8080/calibrate.html?camera=<id>`).
+
+- **Snapshot.** Real cameras show a frame grabbed from the relay by the vision-worker, at the camera's calibrated size. Simulated cameras show a synthetic render from their pose: floor grid, zones, walls 2.5 m high and red markers at wall ends.
+- **Point pairs.** Click a floor feature on the snapshot, then the same feature on the floor plan (or the other way round). Drag markers to move them; select a pair and press Delete to remove it. From 4 pairs on, the fit is computed as a dry run. It shows the RMS (good < 0.3 m, acceptable < 0.5 m), the error of each pair, a reprojected 1 m grid on the snapshot, and the fitted field of view on the plan. If a pair looks wrong, the studio says which one and what the RMS would be without it.
+- **Region of interest.** Outline the floor area to analyse. Detections with feet outside are ignored, and the field of view, coverage and cell ownership shrink to match.
+- **Save** stores the calibration and the ROI and shows coverage before and after. The vision-worker picks up camera changes, including new cameras, within 15 s without a restart.
+
+API: `GET /v1/cameras/{id}/snapshot`, `POST /v1/cameras/{id}/calibration?dry_run=true`, `PUT /v1/cameras/{id}/roi {"polygon": [{"x":0,"y":360}, ...]}` (an empty polygon means the whole image).
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:
 
 ```bash
-docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -v cv-gobuild:/root/.cache/go-build -w /src golang:1   sh -c 'gofmt -l . ; go vet ./... && go test -race ./...'
+docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -v cv-gobuild:/root/.cache/go-build -w /src golang:1 \
+  sh -c 'gofmt -l . ; go vet ./... && go test -race ./...'
 ```
 
 Replay through the compose image: `docker compose --profile app run --rm vision-worker -replay-from ... -replay-to ...`.
+
+## Event contracts (protobuf)
+
+Events are defined in [events.proto](api/proto/campusvision/events/v1/events.proto). After editing it, lint and regenerate `internal/gen/eventsv1` in Docker:
+
+```bash
+docker run --rm -v "$PWD:/src" -v cv-gomod:/go/pkg/mod -w /src golang:1 sh scripts/gen-proto.sh
+```
+
+Workers publish protobuf by default. `EVENT_FORMAT=json` (or `-event-format json`) falls back to JSON. Aggregators read both formats, so upgrade aggregators before workers.
 
 ## Upgrading the dev stream
 
@@ -61,12 +156,15 @@ NATS cannot change a stream's retention policy in place. If the aggregator logs 
 docker run --rm --network campusvision_default natsio/nats-box nats -s nats://nats:4222 stream rm DETECTIONS -f
 ```
 
-## API (M0)
+## API
 
 | Method | Path | Spec |
 |---|---|---|
 | GET | `/v1/sites` | REQ-003-2 |
-| GET | `/v1/floors/{id}` | REQ-003-3 |
+| GET | `/v1/floors/{id}` (cameras include `health`, REQ-009-5) | REQ-003-3 |
+| GET | `/v1/cameras/{id}` | REQ-009-5 |
+| POST | `/v1/onvif/probe` `{address, username, password}` | REQ-008-3/4 |
+| POST | `/v1/onvif/discover` `{timeout_ms}` | REQ-008-1 |
 | GET | `/v1/floors/{id}/coverage` | REQ-003-6 |
 | POST | `/v1/cameras` | REQ-003-4 |
 | POST | `/v1/cameras/{id}/calibration` | REQ-003-5 |

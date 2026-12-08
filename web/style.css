@@ -46,6 +46,7 @@ aside { width: 340px; overflow-y: auto; padding: 12px 12px 12px 0; display: flex
 .zbar i { display: block; height: 100%; border-radius: 3px; }
 .state { font-size: 12px; color: var(--text-2); white-space: nowrap; }
 .state b { font-weight: 600; margin-right: 3px; }
+.sdot { font-size: 11px; }
 .covzones li, .cams li { display: flex; justify-content: space-between; padding: 2px 0; }
 
 .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); padding-top: 8px; }
@@ -67,3 +68,26 @@ aside { width: 340px; overflow-y: auto; padding: 12px 12px 12px 0; display: flex
 .tablewrap table { border-collapse: collapse; width: 100%; }
 .tablewrap td, .tablewrap th { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); }
 summary { font-size: 12px; color: var(--text-2); cursor: pointer; margin-top: 6px; }
+
+/* Calibration studio (SPEC-012) */
+a.back { color: var(--accent); text-decoration: none; font-size: 13px; }
+.studio { display: grid; grid-template-columns: 1fr 1fr 340px; gap: 12px; padding: 12px; min-height: 0; }
+.studio aside { width: auto; padding: 0; }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.pane h2 { margin-bottom: 6px; }
+.canvaswrap { flex: 1; display: flex; min-height: 300px; }
+.canvaswrap canvas { cursor: crosshair; touch-action: none; }
+.canvaswrap canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hint { margin: 6px 0 0; min-height: 2.6em; }
+.quality { font-size: 16px; margin-bottom: 4px; }
+.pairs { max-height: 260px; }
+.pairs tr.sel td { background: #eaf2fc; }
+.pairs tr[data-i] { cursor: pointer; }
+.flag { color: var(--text); font-weight: 600; white-space: nowrap; }
+button.link { border: 0; background: none; color: var(--text-2); cursor: pointer; padding: 0 4px; }
+button.link:hover { color: var(--text); }
+.row { display: flex; gap: 8px; margin-top: 8px; }
+.row button, #refresh-snap { border: 1px solid #ccc; background: #fff; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+#save { margin-top: 10px; }
+#save:disabled { opacity: 0.45; cursor: default; }
+.cams a { color: var(--accent); text-decoration: none; margin-left: 6px; }

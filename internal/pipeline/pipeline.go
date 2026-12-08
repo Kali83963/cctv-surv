@@ -14,8 +14,9 @@ import (
 	"campusvision/internal/track"
 )
 
-// Detector produces person detections for the frame at ts. REQ-004-1
-// M0: sim.Camera. M1: a decoder + Triton implementation.
+// Detector produces person detections for the frame at ts (pull model). REQ-004-1
+// Simulated cameras implement it (sim.Camera). Real cameras push detections from the
+// decoder + inference server through Camera.Observe instead (SPEC-010 REQ-010-3).
 type Detector interface {
 	Detect(ts time.Time) ([]track.Detection, error)
 }
@@ -30,6 +31,7 @@ type lastPos struct {
 type Camera struct {
 	ID      string
 	H       geo.Homography // image → floor
+	ROI     geo.Polygon    // image pixels; empty = whole image (REQ-012-3)
 	det     Detector
 	tracker *track.Tracker
 	own     *fusion.Ownership
@@ -41,11 +43,30 @@ func NewCamera(id string, h geo.Homography, det Detector, own *fusion.Ownership)
 	return &Camera{ID: id, H: h, det: det, tracker: track.New(track.DefaultConfig()), own: own, last: map[uint64]lastPos{}}
 }
 
-// Process runs one frame. REQ-004-3, REQ-004-4, REQ-004-5
+// Process pulls detections from the camera's Detector and runs the chain. REQ-004-3/4/5
 func (c *Camera) Process(ts time.Time) ([]events.Detection, error) {
+	if c.det == nil {
+		return nil, fmt.Errorf("camera %s has no pull detector (use Observe)", c.ID)
+	}
 	dets, err := c.det.Detect(ts)
 	if err != nil {
 		return nil, err
+	}
+	return c.Observe(ts, dets), nil
+}
+
+// Observe runs tracking, projection, velocity and ownership on detections for the frame at
+// ts. Real cameras call it with inference results. Not safe for concurrent use per camera.
+// REQ-004-3/4/5, REQ-010-3
+func (c *Camera) Observe(ts time.Time, dets []track.Detection) []events.Detection {
+	if len(c.ROI) >= 3 { // outside the region of interest: never tracked (REQ-012-3)
+		kept := dets[:0:0]
+		for _, d := range dets {
+			if fx, fy := d.Box.FootPoint(); c.ROI.Contains(geo.Point{X: fx, Y: fy}) {
+				kept = append(kept, d)
+			}
+		}
+		dets = kept
 	}
 	tracks := c.tracker.Update(dets)
 	out := make([]events.Detection, 0, len(tracks))
@@ -79,7 +100,13 @@ func (c *Camera) Process(ts time.Time) ([]events.Detection, error) {
 			delete(c.last, id)
 		}
 	}
-	return out, nil
+	return out
+}
+
+// Batch wraps a camera's detections as an event. REQ-004-2
+func Batch(siteID, floorID, cameraID string, ts time.Time, jobID string, dets []events.Detection) events.DetectionBatch {
+	return events.DetectionBatch{V: events.SchemaVersion, SiteID: siteID, FloorID: floorID, CameraID: cameraID,
+		TS: ts.UnixMilli(), JobID: jobID, Detections: dets}
 }
 
 // Event precision (REQ-004-8): rounding keeps JSON compact without losing physical meaning.
@@ -98,6 +125,14 @@ type CameraSpec struct {
 	ImageH    int
 	Pose      *geo.CameraPose
 	Simulated bool
+	ROI       geo.Polygon // image pixels; empty = whole image (REQ-012-3)
+	// RealDetector marks a non-simulated camera whose stream is decoded and run through the
+	// inference server (SPEC-010). Such cameras own cells and get a Floor.Real pipeline.
+	RealDetector bool
+}
+
+func (c CameraSpec) detects() bool {
+	return (c.Simulated && c.Pose != nil) || (!c.Simulated && c.RealDetector)
 }
 
 // ZoneSpec describes a zone.
@@ -119,7 +154,8 @@ type FloorSpec struct {
 type Floor struct {
 	SiteID, FloorID string
 	World           *sim.World
-	Cameras         []*Camera
+	Cameras         []*Camera          // simulated, driven by Tick
+	Real            map[string]*Camera // real cameras with a detector, driven by Observe
 	Own             *fusion.Ownership
 	Skipped         []string // cameras without a usable detector
 }
@@ -130,7 +166,7 @@ func BuildOwnership(spec FloorSpec) *fusion.Ownership {
 	for _, c := range spec.Cameras {
 		fov := c.FOV
 		if len(fov) == 0 && c.ImageW > 0 {
-			if p := geo.FieldOfView(c.H, c.ImageW, c.ImageH, c.Pos, c.MaxRange); p != nil {
+			if p := geo.FieldOfViewROI(c.H, c.ImageW, c.ImageH, c.ROI, c.Pos, c.MaxRange); p != nil {
 				fov = geo.MultiPolygon{p}
 			}
 		}
@@ -139,12 +175,10 @@ func BuildOwnership(spec FloorSpec) *fusion.Ownership {
 	return fusion.Build(spec.Grid, views)
 }
 
-// NewSimFloor builds a floor whose simulated cameras observe a simulated world.
-// scale multiplies the daily population curve.
+// NewSimFloor builds a floor whose simulated cameras observe a simulated world, and whose real
+// detecting cameras get pipelines that share the same ownership mask.
+// scale multiplies the daily population curve. A floor without zones has no simulated world.
 func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*Floor, error) {
-	if len(spec.Zones) == 0 {
-		return nil, fmt.Errorf("floor %s has no zones to simulate", spec.FloorID)
-	}
 	var zones []sim.ZoneProfile
 	var entrances []geo.Point
 	for _, z := range spec.Zones {
@@ -153,15 +187,35 @@ func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*F
 			entrances = append(entrances, z.Poly.Centroid())
 		}
 	}
-	f := &Floor{SiteID: spec.SiteID, FloorID: spec.FloorID, World: sim.NewWorld(seed, zones, entrances, scale)}
-	f.Own = BuildOwnership(spec)
-	for i, c := range spec.Cameras {
-		if !c.Simulated || c.Pose == nil {
+	f := &Floor{SiteID: spec.SiteID, FloorID: spec.FloorID, Real: map[string]*Camera{}}
+	if len(zones) > 0 {
+		f.World = sim.NewWorld(seed, zones, entrances, scale)
+	}
+	// Only cameras that produce detections may own cells: otherwise an ingest-only camera
+	// would take cells from a detecting one and those people would never be counted. REQ-009-7
+	detecting := spec
+	detecting.Cameras = nil
+	for _, c := range spec.Cameras {
+		if c.detects() && (!c.Simulated || f.World != nil) {
+			detecting.Cameras = append(detecting.Cameras, c)
+		} else {
 			f.Skipped = append(f.Skipped, c.ID)
-			continue
 		}
-		det := sim.NewCamera(*c.Pose, f.World, noise, seed+int64(i)+1)
-		f.Cameras = append(f.Cameras, NewCamera(c.ID, c.H, det, f.Own))
+	}
+	f.Own = BuildOwnership(detecting)
+	for i, c := range spec.Cameras {
+		switch {
+		case !c.detects():
+		case c.Simulated && f.World != nil:
+			det := sim.NewCamera(*c.Pose, f.World, noise, seed+int64(i)+1)
+			cam := NewCamera(c.ID, c.H, det, f.Own)
+			cam.ROI = c.ROI
+			f.Cameras = append(f.Cameras, cam)
+		case !c.Simulated:
+			cam := NewCamera(c.ID, c.H, nil, f.Own)
+			cam.ROI = c.ROI
+			f.Real[c.ID] = cam
+		}
 	}
 	return f, nil
 }
@@ -177,16 +231,16 @@ func (f *Floor) Tick(ts time.Time, dt float64, jobID string) ([]events.Detection
 		if err != nil {
 			return nil, fmt.Errorf("camera %s: %w", c.ID, err)
 		}
-		out = append(out, events.DetectionBatch{
-			V: events.SchemaVersion, SiteID: f.SiteID, FloorID: f.FloorID, CameraID: c.ID,
-			TS: ts.UnixMilli(), JobID: jobID, Detections: dets,
-		})
+		out = append(out, Batch(f.SiteID, f.FloorID, c.ID, ts, jobID, dets))
 	}
 	return out, nil
 }
 
 // TruthInCoverage counts simulated people standing in a covered (owned) cell.
 func (f *Floor) TruthInCoverage() int {
+	if f.World == nil {
+		return 0
+	}
 	n := 0
 	for _, a := range f.World.Agents() {
 		if _, ok := f.Own.Owner(a.Pos); ok {

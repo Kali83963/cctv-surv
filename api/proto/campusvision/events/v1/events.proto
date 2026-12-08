@@ -1,0 +1,62 @@
+// Event contracts between vision-workers and the analytics pipeline (SPEC-007, ADR-001).
+// Published on JetStream subjects det.<site>.<floor>.<camera> and det.<site>.<floor>._ctl
+// with NATS header Content-Type: application/x-protobuf.
+//
+// Coordinates are fixed-point integers at the precision of REQ-004-8, which is lossless
+// for values already rounded to that precision and much smaller than floats on the wire.
+syntax = "proto3";
+
+package campusvision.events.v1;
+
+option go_package = "campusvision/internal/gen/eventsv1;eventsv1";
+
+// Detection is one tracked person in one frame.
+message Detection {
+  // Tracker ID, unique per camera while the worker runs.
+  uint64 track_id = 1;
+  // Bounding box x1, y1, x2, y2 in image pixels × 10 (0.1 px).
+  repeated sint32 bbox_dpx = 2;
+  // Detector confidence × 1000.
+  uint32 conf_permille = 3;
+  // Foot point x, y in image pixels × 10.
+  repeated sint32 foot_dpx = 4;
+  // Floor position x, y in millimetres (per-floor local frame).
+  repeated sint32 world_mm = 5;
+  // Velocity x, y in millimetres per second.
+  repeated sint32 vel_mm_s = 6;
+  // True when this camera owns the map cell (ADR-006).
+  bool owned = 7;
+}
+
+// DetectionBatch is one camera frame's output. Published even when empty so that
+// downstream watermarks keep advancing.
+message DetectionBatch {
+  // Schema version of the domain model (events.SchemaVersion).
+  uint32 v = 1;
+  string site_id = 2;
+  string floor_id = 3;
+  string camera_id = 4;
+  // Frame time, Unix milliseconds.
+  int64 ts_ms = 5;
+  // Replay job ID; empty for live.
+  string job_id = 6;
+  repeated Detection detections = 7;
+}
+
+// ControlKind is the kind of a control message.
+enum ControlKind {
+  CONTROL_KIND_UNSPECIFIED = 0;
+  // A replay job has published all its frames.
+  CONTROL_KIND_JOB_END = 1;
+}
+
+// Control is an out-of-band message on the control subject.
+message Control {
+  uint32 v = 1;
+  ControlKind kind = 2;
+  string site_id = 3;
+  string floor_id = 4;
+  string job_id = 5;
+  int64 from_ms = 6;
+  int64 to_ms = 7;
+}

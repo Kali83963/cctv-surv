@@ -1,0 +1,20 @@
+version: v2
+managed:
+  enabled: true
+  disable:
+    # Our own protos set their options in the file; managed mode is only for the vendored file.
+    - path: campusvision
+  override:
+    # go_package is set here so the vendored proto stays byte-identical to upstream.
+    - file_option: go_package
+      path: inference/open_inference_grpc.proto
+      value: campusvision/internal/gen/inferencepb
+plugins:
+  - local: protoc-gen-go
+    out: internal/gen
+    opt:
+      - module=campusvision/internal/gen
+  - local: protoc-gen-go-grpc
+    out: internal/gen
+    opt:
+      - module=campusvision/internal/gen

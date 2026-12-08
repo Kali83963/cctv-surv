@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Campus Vision: Calibration studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <a href="./" class="back">← Map</a>
+    <h1>Calibration studio</h1>
+    <label>Camera <select id="camera"></select></label>
+    <div class="seg" role="tablist" aria-label="Tool">
+      <button id="tool-points" class="on" role="tab" aria-selected="true">Point pairs</button>
+      <button id="tool-roi" role="tab" aria-selected="false">Region of interest</button>
+    </div>
+    <button id="refresh-snap">Refresh snapshot</button>
+    <span id="status" class="muted" role="status"></span>
+  </header>
+
+  <main class="studio">
+    <section class="pane">
+      <h2>Camera snapshot <span id="snap-meta" class="muted"></span></h2>
+      <div class="canvaswrap">
+        <canvas id="img" tabindex="0" aria-label="Camera snapshot: click to place image points or ROI vertices; drag to move them"></canvas>
+      </div>
+      <p id="hint" class="muted hint"></p>
+    </section>
+    <section class="pane">
+      <h2>Floor plan <span id="floor-name" class="muted"></span></h2>
+      <div class="canvaswrap">
+        <canvas id="plan" tabindex="0" aria-label="Floor plan: click to place floor points; drag to move them"></canvas>
+      </div>
+      <p class="muted hint">Floor coordinates are metres. Dashed outline: field of view from the fit; grey: the stored one.</p>
+    </section>
+
+    <aside>
+      <section class="card">
+        <h2>Fit quality</h2>
+        <div id="quality" class="quality">–</div>
+        <div class="muted" id="quality-sub">Add at least 4 point pairs.</div>
+      </section>
+
+      <section class="card">
+        <h2>Point pairs</h2>
+        <div class="tablewrap pairs">
+          <table>
+            <thead><tr><th>#</th><th>Image (px)</th><th>Floor (m)</th><th>Error</th><th></th></tr></thead>
+            <tbody id="pairs"></tbody>
+          </table>
+        </div>
+        <div class="muted" id="pending"></div>
+      </section>
+
+      <section class="card">
+        <h2>Region of interest</h2>
+        <div class="muted" id="roi-info">Whole image.</div>
+        <div class="row">
+          <button id="roi-undo">Remove last vertex</button>
+          <button id="roi-clear">Whole image</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Coverage</h2>
+        <div class="kv"><span>Walkable area covered</span><b id="cov">–</b></div>
+        <button id="save" class="primary" disabled>Save</button>
+        <div class="muted" id="save-msg"></div>
+      </section>
+    </aside>
+  </main>
+  <script src="calibrate.js"></script>
+</body>
+</html>
