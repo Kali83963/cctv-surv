@@ -29,7 +29,7 @@ const state = {
 };
 
 async function api(path) {
-  const r = await fetch(path);
+  const r = await CV.fetch(path); // signs in again on 401 (REQ-013-9)
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
     throw new Error(body.error || `${r.status} ${r.statusText}`);
@@ -44,6 +44,16 @@ const zoneState = (pct) => (pct > 90 ? STATUS.full : pct >= 70 ? STATUS.busy : S
 // ---------- bootstrap ----------
 async function init() {
   wireControls();
+  try { await CV.whoami($('user')); } catch (e) { status(e.message); return; }
+  if (!CV.can('live:read')) { // REQ-013-9: the live stream needs the operator role
+    $('mode-live').hidden = true;
+    state.mode = 'hist';
+    $('mode-hist').classList.add('on');
+    $('mode-hist').setAttribute('aria-selected', true);
+    $('hist-controls').hidden = false;
+    $('chart-card').hidden = false;
+    setPreset(60);
+  }
   let sites;
   try { sites = await api('/v1/sites'); } catch (e) { status(`API error: ${e.message}`); return; }
   const sel = $('floor');
@@ -51,7 +61,12 @@ async function init() {
   for (const s of sites) for (const b of s.buildings) for (const f of b.floors) {
     sel.add(new Option(`${s.name} › ${b.name} › ${f.name}`, f.id));
   }
-  if (!sel.options.length) { status('No floors yet. Run: go run ./tools/seed'); return; }
+  if (!sel.options.length) {
+    status(CV.me.scope.includes('*') ? 'No floors yet. Run: go run ./tools/seed'
+      : CV.me.scope.length ? `No floors in your assigned sites or buildings (${CV.me.scope.join(', ')}).`
+        : 'Your account has no sites or buildings assigned (cv_scope).');
+    return;
+  }
   await loadFloor(sel.value);
 }
 
@@ -133,7 +148,13 @@ function startLive() {
   status('Waiting for live data… (is vision-worker running?)');
   const es = new EventSource(`/v1/floors/${state.floor.id}/live`);
   es.onmessage = (e) => onLive(JSON.parse(e.data));
-  es.onerror = () => status('Live stream interrupted, reconnecting…');
+  es.onerror = () => {
+    status('Live stream interrupted, reconnecting…');
+    // A refused reconnect closes the stream for good: sign in again if the session has ended.
+    if (es.readyState === EventSource.CLOSED && state.es === es) {
+      CV.fetch('/v1/me').then(() => setTimeout(() => { if (state.es === es) startLive(); }, 3000)).catch(() => {});
+    }
+  };
   state.es = es;
 }
 
@@ -258,7 +279,9 @@ function renderCams() {
       what = st ? `<span class="sdot" style="color:${st.color}" aria-hidden="true">${st.icon}</span> ${st.label}` : 'no stream report';
       if (h && h.status === 'online') what += ` · ${fmt(h.fps, 0)} fps · ${h.width}×${h.height} ${escapeHTML(h.codec)}`;
     }
-    return `<li><span>${escapeHTML(c.name)}<a href="calibrate.html?camera=${encodeURIComponent(c.id)}" title="Open in the calibration studio">Calibrate</a></span>
+    const cal = CV.can('config:write') // REQ-013-9
+      ? `<a href="calibrate.html?camera=${encodeURIComponent(c.id)}" title="Open in the calibration studio">Calibrate</a>` : '';
+    return `<li><span>${escapeHTML(c.name)}${cal}</span>
     <span class="muted">${what}${c.calibration_error_m != null ? ` · ±${fmt(c.calibration_error_m, 2)} m` : ''}</span></li>`;
   }).join('');
 }

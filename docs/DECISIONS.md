@@ -169,3 +169,21 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - NATS's default 1 MB message limit bounds the JPEG. The worker lowers the JPEG quality until the image fits.
   - Rebuilding a floor restarts its trackers and the simulated world (dev only). Track IDs of the affected cameras restart after a calibration change. Tracks are anonymous and per-camera, so the aggregator does not notice.
   - The snapshot endpoint exposes camera images. It needs authentication and audit logging with the rest of the API in M2.
+
+## ADR-017: OIDC through Keycloak, sessions held by the gateway, permission-per-route RBAC with site/building scope
+- **Date:** 2026-12-08 · **Status:** Accepted (SPEC-013 D1–D5, approved by the user)
+- **Context:**
+  - Every API route, including camera snapshots (video) and the ONVIF probe, is open to anyone who can reach the gateway (ADR-016 consequences).
+  - Plan §3 and §14 call for Keycloak (OIDC), RBAC/ABAC in the gateway, the roles Viewer, Operator, Security and Admin scoped by site or building, and an audit log of every video view and configuration change.
+  - The prototype UI is vanilla JS with no build step. Storing tokens in browser storage would expose them to any script injection.
+- **Decision:**
+  - Keycloak is the identity provider and brokers the institution's IdP. The gateway uses only standard OIDC (discovery, JWKS), so another provider can replace Keycloak.
+  - The gateway is the OIDC client for browsers (backend for frontend): authorization code with PKCE, tokens kept server-side in Postgres (the refresh token sealed), and an opaque HttpOnly `SameSite=Lax` cookie in the browser, plus an Origin check on state-changing requests.
+  - API clients use bearer JWTs, validated locally (RS256/ES256 only, issuer, audience `campus-vision`, expiry).
+  - Roles map to five permissions; every route declares exactly one in a single table, and a test fails for any route without one. Scope comes from the `cv_scope` claim; out-of-scope resources are 404.
+  - The audit log is an append-only hypertable (trigger blocks UPDATE/DELETE; retention drops chunks). Snapshots fail closed when the audit write fails.
+- **Consequences:**
+  - Dev compose gains a Keycloak container and a checked-in dev realm with test users (dev-only passwords).
+  - The gateway becomes stateful (sessions), shared through Postgres so replicas still scale out.
+  - A revoked role takes effect within one access-token lifetime, not instantly.
+  - Service-to-service authentication (NATS, Postgres, MediaMTX) is not covered and needs its own spec before a multi-host deployment.

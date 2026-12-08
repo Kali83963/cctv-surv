@@ -3,6 +3,17 @@
 #   Infrastructure + apps: docker compose --profile app up -d --build
 name: campusvision
 
+x-appenv: &appenv
+  DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
+  SEED_FILE: /deploy/seed/demo-campus.json
+  NATS_URL: nats://nats:4222
+  # Camera credential key (ADR-011); the gateway also seals session tokens with it (SPEC-013).
+  # This default is a public DEV-ONLY key: set CV_SECRET_KEY for any real deployment
+  # (openssl rand -base64 32).
+  CV_SECRET_KEY: ${CV_SECRET_KEY:-+rKUeZVhgKa0hmjyTKBS+/j3VofV/AsjtFcL6rvXK10=}
+  RELAY_API_URL: http://mediamtx:9997
+  RELAY_RTSP_URL: rtsp://mediamtx:8554
+
 services:
   postgres:
     # PostgreSQL 17 + TimescaleDB + PostGIS in one image.
@@ -39,24 +50,40 @@ services:
     volumes: ["./models:/models:ro"]
     ports: ["9000:9000"]
 
+  # Identity provider (SPEC-013, ADR-017). DEV ONLY: start-dev, embedded database, HTTP, and a
+  # checked-in realm with test users and a client secret (README, "Sign-in, roles and audit log").
+  # Browsers reach it at localhost:8081 (the issuer); the gateway reaches it as keycloak:8080.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin-dev
+      KC_HOSTNAME: http://localhost:8081
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes: ["./deploy/keycloak/campusvision-realm.json:/opt/keycloak/data/import/campusvision-realm.json:ro"]
+    ports: ["8081:8080"]
+
   # ---- application services (profile "app") ----
   api-gateway:
     profiles: [app]
     build: { context: ., args: { SERVICE: api-gateway } }
-    environment: &appenv
-      DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
-      SEED_FILE: /deploy/seed/demo-campus.json
-      NATS_URL: nats://nats:4222
-      # Camera credential key (ADR-011). This default is a public DEV-ONLY key: set CV_SECRET_KEY
-      # in the environment for any real deployment (openssl rand -base64 32).
-      CV_SECRET_KEY: ${CV_SECRET_KEY:-+rKUeZVhgKa0hmjyTKBS+/j3VofV/AsjtFcL6rvXK10=}
-      RELAY_API_URL: http://mediamtx:9997
-      RELAY_RTSP_URL: rtsp://mediamtx:8554
+    environment:
+      <<: *appenv
+      # SPEC-013: sign-in through the dev Keycloak. The client secret is the dev realm's.
+      AUTH_MODE: oidc
+      OIDC_ISSUER: http://localhost:8081/realms/campusvision
+      OIDC_DISCOVERY_URL: http://keycloak:8080/realms/campusvision
+      OIDC_CLIENT_ID: campus-vision
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-cv-dev-client-secret}
+      PUBLIC_URL: http://localhost:8080
     ports: ["8080:8080"]
     depends_on:
       postgres: { condition: service_healthy }
       nats: { condition: service_started }
       mediamtx: { condition: service_started }
+      keycloak: { condition: service_started }
 
   analytics-aggregator:
     profiles: [app]

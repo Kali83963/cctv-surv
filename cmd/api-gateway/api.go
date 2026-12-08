@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,78 +10,250 @@ import (
 	"strconv"
 	"time"
 
+	"campusvision/internal/auth"
 	"campusvision/internal/geo"
 	"campusvision/internal/mapsvc"
 	"campusvision/internal/store"
 )
 
+// apiStore is what the handlers read (a *store.Store in production, a fake in tests).
+type apiStore interface {
+	ListSites(ctx context.Context) ([]store.Site, error)
+	GetFloor(ctx context.Context, id string) (*store.Floor, error)
+	GetCoverage(ctx context.Context, floorID string) (*store.Coverage, error)
+	GetCamera(ctx context.Context, id string) (*store.Camera, error)
+	GetHeatmap(ctx context.Context, floorID, jobID, metric string, from, to time.Time, cellM float64) (*store.Heatmap, error)
+	GetTimeSeries(ctx context.Context, floorID, jobID string, from, to time.Time, stepS int) (*store.TimeSeries, error)
+	ListJobs(ctx context.Context) ([]store.Job, error)
+	FloorPlace(ctx context.Context, floorID string) (store.Place, error)
+	FloorPlaces(ctx context.Context) (map[string]store.Place, error)
+	ListAudit(ctx context.Context, f store.AuditFilter) ([]store.AuditRecord, error)
+}
+
 // API holds the HTTP handlers.
 type API struct {
-	st    *store.Store
+	st    apiStore
 	svc   *mapsvc.Service
 	hub   *hub
 	relay *relaySyncer // nil when the relay is disabled
 	snap  requester    // NATS, for relay snapshots (REQ-012-1)
+	auth  *auth.Auth
 }
 
 const maxRange = 31 * 24 * time.Hour
 
-func (a *API) routes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
-	mux.HandleFunc("GET /v1/sites", a.listSites)
-	mux.HandleFunc("GET /v1/floors/{id}", a.getFloor)
-	mux.HandleFunc("GET /v1/floors/{id}/coverage", a.getCoverage)
-	mux.HandleFunc("GET /v1/floors/{id}/heatmap", a.getHeatmap)
-	mux.HandleFunc("GET /v1/floors/{id}/timeseries", a.getTimeSeries)
-	mux.HandleFunc("GET /v1/floors/{id}/live", a.live)
-	mux.HandleFunc("GET /v1/cameras/{id}", a.getCamera)
-	mux.HandleFunc("POST /v1/cameras", a.upsertCamera)
-	mux.HandleFunc("POST /v1/cameras/{id}/calibration", a.calibrate)
-	mux.HandleFunc("PUT /v1/cameras/{id}/roi", a.setROI)
-	mux.HandleFunc("GET /v1/cameras/{id}/snapshot", a.snapshot)
-	mux.HandleFunc("GET /v1/jobs", a.listJobs)
-	mux.HandleFunc("POST /v1/onvif/probe", a.onvifProbe)
-	mux.HandleFunc("POST /v1/onvif/discover", a.onvifDiscover)
+// route is one API route and the single permission it requires (REQ-013-4).
+type route struct {
+	pattern string
+	perm    auth.Permission
+	handler http.HandlerFunc
 }
 
-// REQ-003-2
+// routeTable lists every /v1 route. It is the only place /v1 routes are registered: a route
+// without a permission cannot be added (TestEveryRouteHasPermission).
+func (a *API) routeTable() []route {
+	return []route{
+		{"GET /v1/me", auth.Authenticated, a.me},
+		{"GET /v1/sites", auth.AggregatesRead, a.listSites},
+		{"GET /v1/floors/{id}", auth.AggregatesRead, a.getFloor},
+		{"GET /v1/floors/{id}/coverage", auth.AggregatesRead, a.getCoverage},
+		{"GET /v1/floors/{id}/heatmap", auth.AggregatesRead, a.getHeatmap},
+		{"GET /v1/floors/{id}/timeseries", auth.AggregatesRead, a.getTimeSeries},
+		{"GET /v1/floors/{id}/live", auth.LiveRead, a.live},
+		{"GET /v1/jobs", auth.AggregatesRead, a.listJobs},
+		{"GET /v1/cameras/{id}", auth.AggregatesRead, a.getCamera},
+		{"GET /v1/cameras/{id}/snapshot", auth.VideoView, a.snapshot},
+		{"POST /v1/cameras", auth.ConfigWrite, a.upsertCamera},
+		{"POST /v1/cameras/{id}/calibration", auth.ConfigWrite, a.calibrate},
+		{"PUT /v1/cameras/{id}/roi", auth.ConfigWrite, a.setROI},
+		{"POST /v1/onvif/probe", auth.ConfigWrite, a.onvifProbe},
+		{"POST /v1/onvif/discover", auth.ConfigWrite, a.onvifDiscover},
+		{"GET /v1/audit", auth.AuditRead, a.listAudit},
+	}
+}
+
+func (a *API) routes(mux *http.ServeMux) {
+	// Public: health and sign-in. The static UI is public too (main.go); it holds no data.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /auth/login", a.auth.HandleLogin)
+	mux.HandleFunc("GET /auth/callback", a.auth.HandleCallback)
+	mux.HandleFunc("POST /auth/logout", a.auth.HandleLogout)
+	for _, rt := range a.routeTable() {
+		mux.Handle(rt.pattern, a.auth.Guard(rt.perm, rt.handler))
+	}
+}
+
+// ---- scope (REQ-013-5): out of scope looks exactly like not found ----
+
+func principal(r *http.Request) *auth.Principal { return auth.PrincipalFrom(r.Context()) }
+
+// floorInScope returns store.ErrNotFound for a floor that does not exist or is out of scope.
+func (a *API) floorInScope(r *http.Request, floorID string) error {
+	pl, err := a.st.FloorPlace(r.Context(), floorID)
+	if err != nil {
+		return err
+	}
+	if !principal(r).Scope.Allows(pl.SiteID, pl.BuildingID) {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// cameraInScope returns the camera, or store.ErrNotFound when it is out of scope.
+func (a *API) cameraInScope(r *http.Request, id string) (*store.Camera, error) {
+	cam, err := a.st.GetCamera(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.floorInScope(r, cam.FloorID); err != nil {
+		return nil, err
+	}
+	return cam, nil
+}
+
+// filterSites keeps the sites and buildings within scope.
+func filterSites(sites []store.Site, sc auth.Scope) []store.Site {
+	out := []store.Site{}
+	for _, s := range sites {
+		if sc.Allows(s.ID, "") {
+			out = append(out, s)
+			continue
+		}
+		bs := []store.Building{}
+		for _, b := range s.Buildings {
+			if sc.Allows(s.ID, b.ID) {
+				bs = append(bs, b)
+			}
+		}
+		if len(bs) > 0 {
+			s.Buildings = bs
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ---- audit (REQ-013-7) ----
+
+// record writes the audit record of a configuration change or attempt. Configuration changes
+// are recorded after the change; a failed write is logged at ERROR by auth.Record.
+func (a *API) record(r *http.Request, action, resource string, err error, details map[string]any) {
+	outcome := store.OutcomeOK
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		outcome = store.OutcomeDenied // not found or out of scope
+	case err != nil:
+		outcome = store.OutcomeError
+	}
+	if err != nil {
+		if details == nil {
+			details = map[string]any{}
+		}
+		details["error"] = errorKind(err)
+	}
+	_ = a.auth.Record(r.Context(), r, principal(r), action, resource, outcome, details)
+}
+
+// errorKind names an error for the audit log without its message (which may echo input).
+func errorKind(err error) string {
+	var se *snapshotError
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return "not found or out of scope"
+	case errors.Is(err, mapsvc.ErrInvalid):
+		return "invalid request"
+	case errors.As(err, &se):
+		return se.msg
+	}
+	return "internal error"
+}
+
+// ---- handlers ----
+
+// REQ-013-4: GET /v1/me, the caller's identity and permissions for the UI.
+func (a *API) me(w http.ResponseWriter, r *http.Request) {
+	p := principal(r)
+	writeJSON(w, http.StatusOK, map[string]any{"subject": p.Subject, "username": p.Username, "name": p.Name,
+		"roles": p.Roles, "permissions": p.Permissions(), "scope": p.Scope.Strings(), "method": p.Method,
+		"auth_mode": a.auth.Mode()})
+}
+
+// REQ-003-2; REQ-013-5 filtered to the caller's scope.
 func (a *API) listSites(w http.ResponseWriter, r *http.Request) {
 	sites, err := a.st.ListSites(r.Context())
+	if err == nil {
+		sites = filterSites(sites, principal(r).Scope)
+	}
 	respond(w, sites, err)
 }
 
 // REQ-003-3
 func (a *API) getFloor(w http.ResponseWriter, r *http.Request) {
 	f, err := a.st.GetFloor(r.Context(), r.PathValue("id"))
+	if err == nil && !principal(r).Scope.Allows(f.SiteID, f.BuildingID) {
+		f, err = nil, store.ErrNotFound
+	}
 	respond(w, f, err)
 }
 
 // REQ-003-6
 func (a *API) getCoverage(w http.ResponseWriter, r *http.Request) {
+	if err := a.floorInScope(r, r.PathValue("id")); err != nil {
+		respond(w, nil, err)
+		return
+	}
 	cv, err := a.st.GetCoverage(r.Context(), r.PathValue("id"))
 	respond(w, cv, err)
 }
 
 func (a *API) getCamera(w http.ResponseWriter, r *http.Request) {
-	c, err := a.st.GetCamera(r.Context(), r.PathValue("id"))
+	c, err := a.cameraInScope(r, r.PathValue("id"))
 	respond(w, c, err)
 }
 
-// REQ-003-4
+// credentialChange describes what a camera upsert does to the stored credentials (never them).
+func credentialChange(in mapsvc.CameraInput) string {
+	switch {
+	case in.Username != "":
+		return "set"
+	case in.ClearCredentials:
+		return "cleared"
+	}
+	return "unchanged"
+}
+
+// REQ-003-4; REQ-013-5: the target floor and, when moving, the current one must be in scope.
 func (a *API) upsertCamera(w http.ResponseWriter, r *http.Request) {
 	var in mapsvc.CameraInput
 	if err := decode(r, &in); err != nil {
 		respond(w, nil, err)
 		return
 	}
-	c, err := a.svc.UpsertCamera(r.Context(), in)
+	details := map[string]any{"floor_id": in.FloorID, "credentials": credentialChange(in)}
+	err := error(nil)
+	if in.FloorID != "" {
+		err = a.floorInScope(r, in.FloorID)
+	}
+	if err == nil && in.ID != "" {
+		if old, gerr := a.st.GetCamera(r.Context(), in.ID); gerr == nil {
+			details["previous_floor_id"] = old.FloorID
+			err = a.floorInScope(r, old.FloorID)
+		} else if !errors.Is(gerr, store.ErrNotFound) {
+			err = gerr
+		}
+	}
+	var c *store.Camera
+	if err == nil {
+		c, err = a.svc.UpsertCamera(r.Context(), in)
+	}
 	if err == nil {
 		a.relay.kick() // REQ-009-2
 	}
+	a.record(r, "camera.upsert", "camera:"+in.ID, err, details)
 	respond(w, c, err)
 }
 
-// REQ-003-5; ?dry_run=true fits without storing (REQ-012-2)
+// REQ-003-5; ?dry_run=true fits without storing (REQ-012-2) and is not a change, so not audited.
 func (a *API) calibrate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Points []geo.Correspondence `json:"points"`
@@ -94,7 +267,19 @@ func (a *API) calibrate(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, fmt.Errorf("%w: dry_run must be true or false", mapsvc.ErrInvalid))
 		return
 	}
-	res, err := a.svc.Calibrate(r.Context(), r.PathValue("id"), in.Points, dry)
+	id := r.PathValue("id")
+	var res *mapsvc.CalibrationResult
+	_, err = a.cameraInScope(r, id)
+	if err == nil {
+		res, err = a.svc.Calibrate(r.Context(), id, in.Points, dry)
+	}
+	if !dry {
+		details := map[string]any{"points": len(in.Points)}
+		if res != nil {
+			details["rms_error_m"] = res.RMSErrorM
+		}
+		a.record(r, "camera.calibration", "camera:"+id, err, details)
+	}
 	respond(w, res, err)
 }
 
@@ -107,8 +292,46 @@ func (a *API) setROI(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, err)
 		return
 	}
-	c, err := a.svc.SetROI(r.Context(), r.PathValue("id"), in.Polygon)
+	id := r.PathValue("id")
+	var c *store.Camera
+	_, err := a.cameraInScope(r, id)
+	if err == nil {
+		c, err = a.svc.SetROI(r.Context(), id, in.Polygon)
+	}
+	a.record(r, "camera.roi", "camera:"+id, err, map[string]any{"vertices": len(in.Polygon)})
 	respond(w, c, err)
+}
+
+// REQ-013-7: GET /v1/audit?from&to&actor&action&limit, newest first. The log spans every site,
+// so it needs global scope as well as audit:read.
+func (a *API) listAudit(w http.ResponseWriter, r *http.Request) {
+	if !principal(r).Scope.All {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "reason": "the audit log needs scope *"})
+		return
+	}
+	q := r.URL.Query()
+	f := store.AuditFilter{To: time.Now().UTC(), Actor: q.Get("actor"), Action: q.Get("action"), Limit: 100}
+	f.From = f.To.Add(-7 * 24 * time.Hour)
+	for key, dst := range map[string]*time.Time{"from": &f.From, "to": &f.To} {
+		if s := q.Get(key); s != "" {
+			t, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				respond(w, nil, fmt.Errorf("%w: %s must be RFC3339", mapsvc.ErrInvalid, key))
+				return
+			}
+			*dst = t
+		}
+	}
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > 1000 {
+			respond(w, nil, fmt.Errorf("%w: limit must be 1..1000", mapsvc.ErrInvalid))
+			return
+		}
+		f.Limit = n
+	}
+	recs, err := a.st.ListAudit(r.Context(), f)
+	respond(w, recs, err)
 }
 
 // REQ-005-6
@@ -126,6 +349,9 @@ func (a *API) getHeatmap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, err := a.st.GetFloor(r.Context(), r.PathValue("id"))
+	if err == nil && !principal(r).Scope.Allows(f.SiteID, f.BuildingID) {
+		err = store.ErrNotFound
+	}
 	if err != nil {
 		respond(w, nil, err)
 		return
@@ -152,6 +378,10 @@ func (a *API) getTimeSeries(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, fmt.Errorf("%w: too many buckets (%d); increase step", mapsvc.ErrInvalid, n))
 		return
 	}
+	if err := a.floorInScope(r, r.PathValue("id")); err != nil {
+		respond(w, nil, err)
+		return
+	}
 	ts, err := a.st.GetTimeSeries(r.Context(), r.PathValue("id"), r.URL.Query().Get("job"), from, to, step)
 	respond(w, ts, err)
 }
@@ -159,7 +389,22 @@ func (a *API) getTimeSeries(w http.ResponseWriter, r *http.Request) {
 // REQ-005-8
 func (a *API) listJobs(w http.ResponseWriter, r *http.Request) {
 	jobs, err := a.st.ListJobs(r.Context())
-	respond(w, jobs, err)
+	var places map[string]store.Place
+	if err == nil {
+		places, err = a.st.FloorPlaces(r.Context())
+	}
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	sc := principal(r).Scope
+	out := []store.Job{}
+	for _, j := range jobs { // REQ-013-5
+		if sc.Allows(j.SiteID, places[j.FloorID].BuildingID) {
+			out = append(out, j)
+		}
+	}
+	respond(w, out, nil)
 }
 
 // REQ-005-5: Server-Sent Events stream of live frames (ADR-002).
@@ -170,6 +415,18 @@ func (a *API) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	floor := r.PathValue("id")
+	if err := a.floorInScope(r, floor); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	// REQ-013-2: the stream ends when the caller's access token does; EventSource reconnects,
+	// which re-authenticates (refreshing the session, re-reading roles and scope).
+	var expired <-chan time.Time
+	if p := principal(r); p.Method != auth.MethodOff && !p.Expires.IsZero() {
+		t := time.NewTimer(time.Until(p.Expires))
+		defer t.Stop()
+		expired = t.C
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -186,6 +443,8 @@ func (a *API) live(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-expired:
 			return
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")

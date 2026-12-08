@@ -14,6 +14,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"campusvision/internal/auth"
 	"campusvision/internal/bus"
 	"campusvision/internal/config"
 	"campusvision/internal/events"
@@ -61,7 +62,23 @@ func main() {
 	if box == nil {
 		slog.Warn("CV_SECRET_KEY not set: cameras with credentials will be refused (ADR-011)")
 	}
-	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc}
+	// SPEC-013: authentication, roles and scope, audit log.
+	acfg, err := auth.LoadConfig(os.Getenv)
+	if err != nil {
+		fatal("auth config", err)
+	}
+	if err := st.SetAuditRetention(ctx, acfg.AuditRetention); err != nil {
+		fatal("audit retention", err)
+	}
+	au := auth.NewOff(acfg, st)
+	if acfg.Mode == auth.ModeOIDC {
+		if au, err = connectAuth(ctx, acfg, st, box); err != nil {
+			fatal("oidc", err)
+		}
+		slog.Info("authentication: OIDC", "issuer", acfg.Issuer, "client", acfg.ClientID, "public_url", acfg.PublicURL)
+	}
+	go au.Run(ctx)
+	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
 		api.relay = newRelaySyncer(st, relayAPI, box)
 		go api.relay.run(ctx)
@@ -86,6 +103,28 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatal("http", err)
 	}
+}
+
+// connectAuth retries discovery while the identity provider is starting (Keycloak takes ~30 s).
+func connectAuth(ctx context.Context, cfg auth.Config, st *store.Store, box *secrets.Box) (*auth.Auth, error) {
+	var lastErr error
+	for i := 0; i < 60; i++ {
+		a, err := auth.New(ctx, cfg, st, box, st)
+		if err == nil {
+			return a, nil
+		}
+		if box == nil {
+			return nil, err
+		}
+		lastErr = err
+		slog.Info("waiting for the identity provider", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return nil, lastErr
 }
 
 // openStore retries while Postgres is starting.

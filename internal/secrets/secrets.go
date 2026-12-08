@@ -90,3 +90,30 @@ func (b *Box) Open(cameraID string, ciphertext, nonce []byte) (Credentials, erro
 	err = json.Unmarshal(plain, &c)
 	return c, err
 }
+
+// SealBytes encrypts arbitrary data bound to aad (SPEC-013: session tokens, bound to the cookie).
+func (b *Box) SealBytes(aad, plain []byte) (ciphertext, nonce []byte, err error) {
+	if b == nil {
+		return nil, nil, ErrNoKey
+	}
+	nonce = make([]byte, b.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, nil, err
+	}
+	return b.aead.Seal(nil, nonce, plain, aad), nonce, nil
+}
+
+// OpenBytes decrypts data sealed with SealBytes for the same aad.
+func (b *Box) OpenBytes(aad, ciphertext, nonce []byte) ([]byte, error) {
+	if b == nil {
+		return nil, ErrNoKey
+	}
+	if len(nonce) != b.aead.NonceSize() {
+		return nil, errors.New("bad nonce")
+	}
+	plain, err := b.aead.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return nil, errors.New("data does not decrypt (wrong key or binding)")
+	}
+	return plain, nil
+}
