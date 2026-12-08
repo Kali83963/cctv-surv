@@ -1,7 +1,11 @@
 // Package config reads service configuration from the environment with local-dev defaults (REQ-001-5).
 package config
 
-import "os"
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
 
 // Config is shared by all services.
 type Config struct {
@@ -25,4 +29,16 @@ func Env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// DetectorInputPx reads DETECTOR_INPUT_PX, the detector's input size in pixels (default 640):
+// the api-gateway's quality layer and the vision-worker's ownership must use the same value.
+// REQ-015-10
+func DetectorInputPx() (int, error) {
+	v := Env("DETECTOR_INPUT_PX", "640")
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 32 || n > 4096 {
+		return 0, fmt.Errorf("DETECTOR_INPUT_PX %q: want a pixel size, 32..4096", v)
+	}
+	return n, nil
 }

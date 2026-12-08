@@ -63,3 +63,29 @@ func TestWorldPopulationFollowsTarget(t *testing.T) {
 		}
 	}
 }
+
+// REQ-015-4: a person behind a wall is not detected; through a door, or with no walls, they are.
+func TestOcclusion(t *testing.T) {
+	pose := geo.CameraPose{X: 0, Y: 10, HeightM: 4, YawDeg: 0, TiltDeg: 15, HFOVDeg: 90, ImageW: 1280, ImageH: 720}
+	c := NewCamera(pose, nil, DefaultNoise(), 1)
+	behind, door, front := geo.Point{X: 12, Y: 8}, geo.Point{X: 12, Y: 10}, geo.Point{X: 5.5, Y: 9}
+	for _, p := range []geo.Point{behind, door, front} {
+		if _, ok := c.VisibleBox(p); !ok {
+			t.Fatalf("%v not visible without walls", p)
+		}
+	}
+	c.Walls = []geo.Segment{
+		{A: geo.Point{X: 6, Y: 0}, B: geo.Point{X: 6, Y: 9.5}},
+		{A: geo.Point{X: 6, Y: 10.5}, B: geo.Point{X: 6, Y: 20}},
+		{A: geo.Point{X: 0.05, Y: 0}, B: geo.Point{X: 0.05, Y: 20}}, // the camera's own wall: ignored
+	}
+	if _, ok := c.VisibleBox(behind); ok {
+		t.Fatal("person behind the wall detected")
+	}
+	if _, ok := c.VisibleBox(door); !ok {
+		t.Fatal("person seen through the door not detected")
+	}
+	if _, ok := c.VisibleBox(front); !ok {
+		t.Fatal("person in front of the wall not detected")
+	}
+}

@@ -5,6 +5,57 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-08: M2.3 Wall occlusion and detection quality (SPEC-015)
+
+#### Added
+- `geo.Visibility` and `geo.Blocked` (REQ-015-1):
+  - The visibility polygon is ray-cast against wall segments, with rays through every endpoint and at least every 1°.
+  - Doors are seen through.
+  - Walls within 0.1 m of the camera are ignored.
+- Occluded FOVs (REQ-015-2): the store intersects the ROI footprint with the visibility polygon before clipping to range and floor bounds. This applies to camera upsert, calibration (dry runs too) and ROI changes. A fully blocked camera is saved with an empty FOV.
+- Recompute (REQ-015-3):
+  - Migration `0008_fov_version.sql` adds `cameras.fov_version`.
+  - The api-gateway recomputes older FOVs once at start-up, and logs how many.
+  - `mapsvc.RecomputeFloor`, which the seed tool calls after loading walls.
+  - A recompute bumps `updated_at`, so the vision-worker reloads.
+- `geo.NewScaler(H, w, h)` (REQ-015-5): Jacobian singular values (`At`) and a person's height in pixels (`PersonHeightPx`), projected through the camera recovered from H.
+- `fusion.Assess` (REQ-015-6): per cell, the owner, the person height in stream and detector pixels, and the band. Good is ≥ 64 px, fair 32–64 px and poor < 32 px.
+- `GET /v1/floors/{id}/quality` (REQ-015-7):
+  - Needs `aggregates:read` and the floor in scope.
+  - Returns cells `[ix, iy, camera_id, person_px_detector, band]` and the area in each band.
+  - Uses a 1 m grid when the floor grid exceeds 50 000 cells.
+  - Is cached per camera configuration version.
+- Coverage (REQ-015-8) gains `quality_area_m2` for the floor (walkable) and per zone, and per camera `cameras[].suggested_max_range_m`.
+- UI (REQ-015-9):
+  - A **Detection quality** layer: three violet steps, legend, and a tooltip with band, camera and px. It is exclusive with the heatmap.
+  - The coverage panel shows good/fair/poor % and cameras whose detection range is at least 1 m shorter than their range.
+- `DETECTOR_INPUT_PX` (default 640) in the shared compose environment, read by the api-gateway and vision-worker through `config.DetectorInputPx` (REQ-015-10).
+- Tests:
+  - `geo`: `TestVisibilityRoom`, `TestVisibilityCorners`, `TestCameraOnWall`, `TestWallsFromGeoJSON`, `TestGroundScaleMatchesPose`, `TestGroundScaleNoisyCalibration` and `TestGroundScaleBehindCamera`.
+  - `mapsvc`: `TestFOVOccluded` and `TestRecomputeFOV`.
+  - `sim`: `TestOcclusion`.
+  - `fusion`: `TestOwnershipByDetail`, `TestOwnershipMatchesQuality` and `TestNoOwnerBehindWall`.
+  - Gateway: `TestQualityAPI` and `TestCoverageQuality`.
+  - Store integration: `TestFOVRecomputedWithWalls`.
+
+#### Changed
+- Ownership (REQ-015-6, ADR-019 D5):
+  - A cell goes to the camera showing a person tallest at the detector's input; within 10%, to the nearer camera.
+  - Cameras' line of sight respects walls.
+  - `fusion.Build` takes the detector input size and is derived from `Assess`.
+- The simulator does not see people behind walls (REQ-015-4). The accuracy gate measures **8.4% MAE** (gate 15%; 7.8% at M1).
+- `mapsvc.Store` and the FOV store writes take a `store.RawFOV` (footprint plus visibility WKT).
+- ADR-019 D3 was amended (SPEC-015 r2): the person height is projected through the camera recovered from H, because 1.7 m × the Jacobian's scale was up to 63% off.
+
+#### Verified
+- Unit: `go vet` clean and `go test -race ./...` passes in Docker. Store integration tests pass against the dev Postgres.
+- Live on the dev stack:
+  - Marking `cam-cafe` stale and restarting the api-gateway logged `recomputed camera FOVs … cameras=1`. The vision-worker reloaded 8 s later.
+  - `cam-cafe` dropped from 99 m² to 6.5 m² of the study rooms; the rest is seen through the door.
+  - Floor coverage is 66.9%: good 17%, fair 38%, poor 11% of the walkable area.
+  - Each zone's band areas match its PostGIS-covered area within 0.1–1.7 m² (grid discretisation).
+- Browser, as the dev admin: the layer, legend, tooltip ("Detection quality: Fair · Reading Hall NW · 51 px") and coverage panel work, with no console errors.
+
 ### 2026-12-08: M2.2 Recording service (SPEC-014)
 
 #### Added

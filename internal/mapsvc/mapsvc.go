@@ -33,13 +33,17 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // Store is the persistence the service needs; *store.Store implements it.
 type Store interface {
 	GetCamera(ctx context.Context, id string) (*store.Camera, error)
-	UpsertCamera(ctx context.Context, c store.CameraRow, fovWKT string) error
+	ListCameras(ctx context.Context, floorID string) ([]store.Camera, error)
+	UpsertCamera(ctx context.Context, c store.CameraRow, fov store.RawFOV) error
 	SetCameraSecret(ctx context.Context, cameraID string, s store.SealedSecret) error
 	DeleteCameraSecret(ctx context.Context, cameraID string) error
-	UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fovWKT string) error
-	SetROI(ctx context.Context, camID string, roi geo.Polygon, fovWKT string) error
-	ClipFOV(ctx context.Context, floorID, fovWKT string, pos geo.Point, maxRange float64) (json.RawMessage, error)
+	UpdateCalibration(ctx context.Context, camID string, h geo.Homography, rms float64, points []geo.Correspondence, fov store.RawFOV) error
+	SetROI(ctx context.Context, camID string, roi geo.Polygon, fov store.RawFOV) error
+	ClipFOV(ctx context.Context, floorID string, fov store.RawFOV, pos geo.Point, maxRange float64) (json.RawMessage, error)
 	SetRecordingPolicy(ctx context.Context, camID string, p recording.Policy) error
+	FloorWalls(ctx context.Context, floorID string) ([]geo.Segment, error)
+	SetFOV(ctx context.Context, camID string, fov store.RawFOV) error
+	StaleFOVCameras(ctx context.Context) ([]string, error)
 }
 
 // Service is the map service.
@@ -160,12 +164,12 @@ func (s *Service) UpsertCamera(ctx context.Context, in CameraInput) (*store.Came
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	fov := geo.FieldOfViewROI(row.Homography, row.ImageW, row.ImageH, roi, row.Position, row.MaxRangeM)
-	wkt := ""
-	if fov != nil {
-		wkt = fov.WKT()
+	walls, err := s.walls(ctx, row.FloorID)
+	if err != nil {
+		return nil, err
 	}
-	if err := s.st.UpsertCamera(ctx, row, wkt); err != nil {
+	fov := RawFOV(row.Homography, row.ImageW, row.ImageH, roi, row.Position, row.MaxRangeM, walls)
+	if err := s.st.UpsertCamera(ctx, row, fov); err != nil {
 		return nil, err
 	}
 	switch {
@@ -193,12 +197,37 @@ type CalibrationResult struct {
 	WithoutRMSM []float64       `json:"without_rms_m"`
 	FOV         json.RawMessage `json:"fov"` // clipped like the stored FOV
 	DryRun      bool            `json:"dry_run"`
-	FOVWKT      string          `json:"-"`
+	RawFOV      store.RawFOV    `json:"-"`
+}
+
+// RawFOV is a camera's unclipped FOV over the ROI (nil: the whole image) and, when the floor has
+// walls, its visibility polygon within maxRange; the store intersects them and clips to the range
+// disc and the floor bounds. REQ-015-2
+func RawFOV(h geo.Homography, imageW, imageH int, roi geo.Polygon, pos geo.Point, maxRange float64, walls []geo.Segment) store.RawFOV {
+	var out store.RawFOV
+	fov := geo.FieldOfViewROI(h, imageW, imageH, roi, pos, maxRange)
+	if fov == nil {
+		return out
+	}
+	out.FOV = fov.WKT()
+	if len(walls) > 0 {
+		out.Visibility = geo.Visibility(pos, walls, maxRange).WKT()
+	}
+	return out
+}
+
+// walls returns a floor's walls (none for an unknown floor: the store then refuses the camera).
+func (s *Service) walls(ctx context.Context, floorID string) ([]geo.Segment, error) {
+	w, err := s.st.FloorWalls(ctx, floorID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	return w, err
 }
 
 // ComputeCalibration fits a homography from point pairs and derives the new FOV over the ROI
-// (nil: the whole image). Pure function.
-func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, roi geo.Polygon, pos geo.Point, maxRange float64) (CalibrationResult, error) {
+// (nil: the whole image), occluded by walls. Pure function.
+func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, roi geo.Polygon, pos geo.Point, maxRange float64, walls []geo.Segment) (CalibrationResult, error) {
 	if len(points) < 4 {
 		return CalibrationResult{}, invalid("need at least 4 point pairs, got %d", len(points))
 	}
@@ -207,10 +236,8 @@ func ComputeCalibration(points []geo.Correspondence, imageW, imageH int, roi geo
 		return CalibrationResult{}, invalid("%v", err)
 	}
 	errs, rms := geo.ReprojectionErrors(h, points)
-	res := CalibrationResult{Homography: h, RMSErrorM: rms, ErrorsM: errs, WithoutRMSM: withoutEach(points)}
-	if fov := geo.FieldOfViewROI(h, imageW, imageH, roi, pos, maxRange); fov != nil {
-		res.FOVWKT = fov.WKT()
-	}
+	res := CalibrationResult{Homography: h, RMSErrorM: rms, ErrorsM: errs, WithoutRMSM: withoutEach(points),
+		RawFOV: RawFOV(h, imageW, imageH, roi, pos, maxRange, walls)}
 	return res, nil
 }
 
@@ -239,18 +266,22 @@ func (s *Service) Calibrate(ctx context.Context, cameraID string, points []geo.C
 	if err != nil {
 		return nil, err
 	}
-	res, err := ComputeCalibration(points, cam.ImageW, cam.ImageH, cam.ROI, cam.Position, cam.MaxRangeM)
+	walls, err := s.walls(ctx, cam.FloorID)
 	if err != nil {
 		return nil, err
 	}
-	if res.FOV, err = s.st.ClipFOV(ctx, cam.FloorID, res.FOVWKT, cam.Position, cam.MaxRangeM); err != nil {
+	res, err := ComputeCalibration(points, cam.ImageW, cam.ImageH, cam.ROI, cam.Position, cam.MaxRangeM, walls)
+	if err != nil {
+		return nil, err
+	}
+	if res.FOV, err = s.st.ClipFOV(ctx, cam.FloorID, res.RawFOV, cam.Position, cam.MaxRangeM); err != nil {
 		return nil, err
 	}
 	res.DryRun = dryRun
 	if dryRun {
 		return &res, nil
 	}
-	if err := s.st.UpdateCalibration(ctx, cameraID, res.Homography, res.RMSErrorM, points, res.FOVWKT); err != nil {
+	if err := s.st.UpdateCalibration(ctx, cameraID, res.Homography, res.RMSErrorM, points, res.RawFOV); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -288,14 +319,70 @@ func (s *Service) SetROI(ctx context.Context, cameraID string, roi geo.Polygon) 
 	if err := ValidateROI(roi, cam.ImageW, cam.ImageH); err != nil {
 		return nil, err
 	}
-	wkt := ""
-	if fov := geo.FieldOfViewROI(cam.Homography, cam.ImageW, cam.ImageH, roi, cam.Position, cam.MaxRangeM); fov != nil {
-		wkt = fov.WKT()
+	walls, err := s.walls(ctx, cam.FloorID)
+	if err != nil {
+		return nil, err
 	}
-	if err := s.st.SetROI(ctx, cameraID, roi, wkt); err != nil {
+	if err := s.st.SetROI(ctx, cameraID, roi, RawFOV(cam.Homography, cam.ImageW, cam.ImageH, roi, cam.Position, cam.MaxRangeM, walls)); err != nil {
 		return nil, err
 	}
 	return s.st.GetCamera(ctx, cameraID)
+}
+
+// recompute stores a camera's FOV under the current rules (walls, version). REQ-015-3
+func (s *Service) recompute(ctx context.Context, c *store.Camera, walls []geo.Segment) error {
+	return s.st.SetFOV(ctx, c.ID, RawFOV(c.Homography, c.ImageW, c.ImageH, c.ROI, c.Position, c.MaxRangeM, walls))
+}
+
+// RecomputeFloor recomputes the FOVs of a floor's cameras after its walls changed, and returns
+// how many. Each bumps the camera's updated_at, so the vision-worker reloads. REQ-015-3
+func (s *Service) RecomputeFloor(ctx context.Context, floorID string) (int, error) {
+	walls, err := s.walls(ctx, floorID)
+	if err != nil {
+		return 0, err
+	}
+	cams, err := s.st.ListCameras(ctx, floorID)
+	if err != nil {
+		return 0, err
+	}
+	for i := range cams {
+		if err := s.recompute(ctx, &cams[i], walls); err != nil {
+			return i, fmt.Errorf("camera %s: %w", cams[i].ID, err)
+		}
+	}
+	return len(cams), nil
+}
+
+// RecomputeStale recomputes every camera whose FOV predates the current rules (fov_version),
+// and returns how many. The api-gateway calls it at start-up. REQ-015-3
+func (s *Service) RecomputeStale(ctx context.Context) (int, error) {
+	ids, err := s.st.StaleFOVCameras(ctx)
+	if err != nil {
+		return 0, err
+	}
+	walls := map[string][]geo.Segment{}
+	n := 0
+	for _, id := range ids {
+		c, err := s.st.GetCamera(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted meanwhile
+		}
+		if err != nil {
+			return n, err
+		}
+		w, ok := walls[c.FloorID]
+		if !ok {
+			if w, err = s.walls(ctx, c.FloorID); err != nil {
+				return n, err
+			}
+			walls[c.FloorID] = w
+		}
+		if err := s.recompute(ctx, c, w); err != nil {
+			return n, fmt.Errorf("camera %s: %w", id, err)
+		}
+		n++
+	}
+	return n, nil
 }
 
 // SetRecordingPolicy validates and stores a camera's recording policy. Only a real camera with

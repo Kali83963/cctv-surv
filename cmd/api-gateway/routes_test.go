@@ -54,6 +54,7 @@ func TestRolePermissionMatrix(t *testing.T) {
 		"GET /v1/sites":                     all,
 		"GET /v1/floors/{id}":               all,
 		"GET /v1/floors/{id}/coverage":      all,
+		"GET /v1/floors/{id}/quality":       all,
 		"GET /v1/floors/{id}/heatmap":       all,
 		"GET /v1/floors/{id}/timeseries":    all,
 		"GET /v1/jobs":                      all,

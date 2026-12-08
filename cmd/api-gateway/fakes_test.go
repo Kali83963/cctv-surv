@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +31,30 @@ type fakeStore struct {
 	segs    []recording.Segment
 	storage *recording.Storage
 	stats   []recording.Stats
+	version int // bumped by every camera write (CameraConfigVersion)
+	// coverZones are the zones GetCoverage reports (the fake has no PostGIS).
+	coverZones []store.ZoneCoverage
+}
+
+// fakeFOV is the camera's unoccluded footprint clipped to its range, as GeoJSON (the fake has
+// no PostGIS; walls are applied by the quality assessment's line-of-sight check).
+func fakeFOV(c store.Camera) json.RawMessage {
+	p := geo.FieldOfViewROI(c.Homography, c.ImageW, c.ImageH, c.ROI, c.Position, c.MaxRangeM)
+	if len(p) < 3 {
+		return json.RawMessage("null")
+	}
+	ring := make([][2]float64, 0, len(p)+1)
+	for _, v := range append(p, p[0]) {
+		ring = append(ring, [2]float64{v.X, v.Y})
+	}
+	b, _ := json.Marshal(map[string]any{"type": "MultiPolygon", "coordinates": [][][][2]float64{{ring}}})
+	return b
+}
+
+func (f *fakeStore) CameraConfigVersion(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strconv.Itoa(f.version), nil
 }
 
 func newFakeStore() *fakeStore {
@@ -43,7 +69,7 @@ func newFakeStore() *fakeStore {
 	for id, floor := range map[string]string{"cam-lib": "lib-g", "cam-gym": "gym-1", "cam-hall": "hall-1"} {
 		p := testPose()
 		row, _ := (&mapsvc.CameraInput{ID: id, FloorID: floor, Pose: &p, Simulated: true}).Resolve()
-		_ = f.UpsertCamera(context.Background(), row, "")
+		_ = f.UpsertCamera(context.Background(), row, store.RawFOV{})
 	}
 	return f
 }
@@ -68,11 +94,33 @@ func (f *fakeStore) GetFloor(_ context.Context, id string) (*store.Floor, error)
 	if !ok {
 		return nil, store.ErrNotFound
 	}
+	fl.Cameras = []store.Camera{}
+	for _, c := range f.cameras {
+		if c.FloorID == id {
+			fl.Cameras = append(fl.Cameras, c)
+		}
+	}
+	sort.Slice(fl.Cameras, func(i, j int) bool { return fl.Cameras[i].ID < fl.Cameras[j].ID })
 	return &fl, nil
 }
 
+func (f *fakeStore) ListCameras(_ context.Context, floorID string) ([]store.Camera, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []store.Camera{}
+	for _, c := range f.cameras {
+		if c.FloorID == floorID {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 func (f *fakeStore) GetCoverage(_ context.Context, id string) (*store.Coverage, error) {
-	return &store.Coverage{FloorID: id}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &store.Coverage{FloorID: id, Zones: append([]store.ZoneCoverage{}, f.coverZones...)}, nil
 }
 
 func (f *fakeStore) GetCamera(_ context.Context, id string) (*store.Camera, error) {
@@ -122,36 +170,46 @@ func (f *fakeStore) ListAudit(context.Context, store.AuditFilter) ([]store.Audit
 
 // mapsvc.Store
 
-func (f *fakeStore) UpsertCamera(_ context.Context, c store.CameraRow, _ string) error {
+func (f *fakeStore) UpsertCamera(_ context.Context, c store.CameraRow, _ store.RawFOV) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	old := f.cameras[c.ID]
 	pose := c.Pose
-	f.cameras[c.ID] = store.Camera{ID: c.ID, SiteID: c.SiteID, FloorID: c.FloorID, Name: c.Name, Pose: pose, Homography: c.Homography,
+	cam := store.Camera{ID: c.ID, SiteID: c.SiteID, FloorID: c.FloorID, Name: c.Name, Pose: pose, Homography: c.Homography,
 		Position: c.Position, ImageW: c.ImageW, ImageH: c.ImageH, MaxRangeM: c.MaxRangeM, Simulated: c.Simulated, ROI: old.ROI}
+	cam.FOV = fakeFOV(cam)
+	f.cameras[c.ID] = cam
+	f.version++
 	return nil
 }
 func (f *fakeStore) SetCameraSecret(context.Context, string, store.SealedSecret) error { return nil }
 func (f *fakeStore) DeleteCameraSecret(context.Context, string) error                  { return nil }
-func (f *fakeStore) UpdateCalibration(_ context.Context, id string, h geo.Homography, rms float64, _ []geo.Correspondence, _ string) error {
+func (f *fakeStore) UpdateCalibration(_ context.Context, id string, h geo.Homography, rms float64, _ []geo.Correspondence, _ store.RawFOV) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.cameras[id]
 	c.Homography, c.CalibrationErrorM = h, &rms
+	c.FOV = fakeFOV(c)
 	f.cameras[id] = c
+	f.version++
 	return nil
 }
-func (f *fakeStore) SetROI(_ context.Context, id string, roi geo.Polygon, _ string) error {
+func (f *fakeStore) SetROI(_ context.Context, id string, roi geo.Polygon, _ store.RawFOV) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.cameras[id]
 	c.ROI = roi
+	c.FOV = fakeFOV(c)
 	f.cameras[id] = c
+	f.version++
 	return nil
 }
-func (f *fakeStore) ClipFOV(context.Context, string, string, geo.Point, float64) (json.RawMessage, error) {
+func (f *fakeStore) ClipFOV(context.Context, string, store.RawFOV, geo.Point, float64) (json.RawMessage, error) {
 	return json.RawMessage(`null`), nil
 }
+func (f *fakeStore) FloorWalls(context.Context, string) ([]geo.Segment, error) { return nil, nil }
+func (f *fakeStore) SetFOV(context.Context, string, store.RawFOV) error        { return nil }
+func (f *fakeStore) StaleFOVCameras(context.Context) ([]string, error)         { return nil, nil }
 func (f *fakeStore) SetRecordingPolicy(_ context.Context, id string, p recording.Policy) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

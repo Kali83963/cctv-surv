@@ -204,3 +204,21 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - Segment times are the relay's clock, not the camera's.
   - Recorded detail is that of the analytics sub-stream (about 11 GB per camera per day at 1 Mbps). Main-stream recording needs a second stream URL per camera.
   - Clip viewing and `recording.Source` (M3) build on this index.
+
+## ADR-019: Walls clip the field of view; ownership and the quality layer use image detail from the homography
+- **Date:** 2026-12-08 · **Status:** Accepted (SPEC-015 D1–D6)
+- **Context:**
+  - FOVs ignore walls, so coverage is overstated and cells behind a wall can be owned by a camera that cannot see them (plan §8.3).
+  - Ownership goes to the nearest camera, but plan §9.3 says the camera with the best pixels-per-metre should own a cell.
+  - Nothing shows where people are too small in the image to be detected (plan §8.3, §12, §17).
+- **Decision:**
+  - Walls are opaque and full height; doors are gaps. A visibility polygon is computed in Go by ray casting and intersected with the FOV before PostGIS clips it to range and bounds. The stored FOV stays the single source for coverage, ownership and the UI.
+  - Image detail comes from H. A person's height is the projection of a 1.7 m person through the camera recovered from H (principal point at the image centre, square pixels). When H fits no such camera, the fallback is 1.7 m × the larger singular value of the floor→image Jacobian. (Amended 2026-12-08, SPEC-015 r2: the Jacobian alone was up to 63% off.) The height is expressed at the detector's input (`DETECTOR_INPUT_PX`, default 640). Bands: good ≥ 64 px, fair 32–64 px, poor < 32 px.
+  - Each cell is owned by the camera showing a person tallest at the detector's input; within 10%, the nearer camera. The ownership mask and the quality layer come from the same function.
+  - Coverage % stays geometric; the quality split is reported beside it.
+- **Consequences:**
+  - Existing FOVs are recomputed once at gateway start (`fov_version`), and the vision-worker reloads.
+  - Coverage % of the demo campus drops where cameras looked through walls; counts change slightly where ownership moves.
+  - The simulator stops seeing through walls.
+  - Glass and low partitions need a later spec (per-wall properties).
+

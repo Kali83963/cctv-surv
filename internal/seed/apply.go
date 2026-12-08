@@ -45,7 +45,12 @@ func Apply(ctx context.Context, st *store.Store, f *File) error {
 					return fmt.Errorf("camera %s: %w", c.ID, err)
 				}
 			}
-			slog.Info("seeded floor", "floor", fl.ID, "zones", len(fl.Zones), "cameras", len(fl.Cameras))
+			// The walls may have changed: cameras added outside the seed need their FOVs too. REQ-015-3
+			n, err := svc.RecomputeFloor(ctx, fl.ID)
+			if err != nil {
+				return fmt.Errorf("recompute FOVs %s: %w", fl.ID, err)
+			}
+			slog.Info("seeded floor", "floor", fl.ID, "zones", len(fl.Zones), "cameras", len(fl.Cameras), "fovs_recomputed", n)
 		}
 	}
 	return nil

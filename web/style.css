@@ -58,6 +58,14 @@ aside { width: 340px; overflow-y: auto; padding: 12px 12px 12px 0; display: flex
 .sw { width: 14px; height: 10px; display: inline-block; border: 1px solid #888; }
 .sw.fov { background: rgba(120,120,120,.12); border-style: dashed; }
 .sw.blind { background: repeating-linear-gradient(45deg, #fff 0 2px, #888 2px 3px); }
+/* Detection quality (SPEC-015 REQ-015-9): one hue (violet), three steps, darker = more detail. */
+.sw.q-good { background: #4b2fa8; border-color: #4b2fa8; }
+.sw.q-fair { background: #9580dc; border-color: #9580dc; }
+.sw.q-poor { background: #d6ccf4; border-color: #b9abe6; }
+.qlegend { display: inline-flex; gap: 2px; flex-wrap: wrap; }
+.covquality { margin-top: 6px; }
+.covquality .qbar { display: flex; height: 8px; border-radius: 2px; overflow: hidden; gap: 2px; margin: 4px 0; background: transparent; }
+.covquality .qbar i { display: block; height: 100%; }
 
 .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line);
   box-shadow: 0 2px 8px rgba(0,0,0,.12); border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap; }
