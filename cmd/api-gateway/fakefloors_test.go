@@ -20,66 +20,82 @@ type fakePlan struct {
 }
 
 type fakeFloors struct {
-	sites     map[string]bool
-	buildings map[string]string // building → site
-	geometry  map[string]*store.Geometry
-	plans     map[string]*fakePlan
-	dataRange map[string][2]time.Time // floors with analytics data
+	sites      map[string]bool
+	siteTenant map[string]string // sites not listed are demo's
+	buildings  map[string]string // building → site
+	geometry   map[string]*store.Geometry
+	plans      map[string]*fakePlan
+	dataRange  map[string][2]time.Time // floors with analytics data
 }
 
 func (f *fakeStore) ff() *fakeFloors {
 	if f.fl == nil {
-		f.fl = &fakeFloors{sites: map[string]bool{"north": true, "south": true},
-			buildings: map[string]string{"lib": "north", "gym": "north", "hall": "south"},
-			geometry:  map[string]*store.Geometry{}, plans: map[string]*fakePlan{}, dataRange: map[string][2]time.Time{}}
+		f.fl = &fakeFloors{sites: map[string]bool{"north": true, "south": true, "ned-main": true},
+			siteTenant: map[string]string{"ned-main": "ned"},
+			buildings:  map[string]string{"lib": "north", "gym": "north", "hall": "south", "ned-b": "ned-main"},
+			geometry:   map[string]*store.Geometry{}, plans: map[string]*fakePlan{}, dataRange: map[string][2]time.Time{}}
 	}
 	return f.fl
 }
 
-func (f *fakeStore) SiteExists(_ context.Context, id string) (bool, error) {
+func (f *fakeStore) SiteExists(ctx context.Context, id string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.ff().sites[id], nil
+	return f.ff().sites[id] && !f.siteHidden(ctx, id), nil
 }
 
-func (f *fakeStore) UpsertSite(_ context.Context, id, _, _ string) error {
+func (f *fakeStore) UpsertSite(ctx context.Context, id, _, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.ff().sites[id] && f.siteHidden(ctx, id) {
+		return errRLS("sites")
+	}
+	if !f.ff().sites[id] {
+		if t := store.TenantFrom(ctx); t != "" {
+			f.ff().siteTenant[id] = t
+		}
+	}
 	f.ff().sites[id] = true
 	return nil
 }
 
-func (f *fakeStore) BuildingSite(_ context.Context, id string) (string, error) {
+func (f *fakeStore) BuildingSite(ctx context.Context, id string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s, ok := f.ff().buildings[id]
-	if !ok {
+	if !ok || f.siteHidden(ctx, s) {
 		return "", store.ErrNotFound
 	}
 	return s, nil
 }
 
-func (f *fakeStore) UpsertBuilding(_ context.Context, id, siteID, _ string) error {
+func (f *fakeStore) UpsertBuilding(ctx context.Context, id, siteID, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if s, ok := f.ff().buildings[id]; ok && f.siteHidden(ctx, s) {
+		return errRLS("buildings")
+	}
 	f.ff().buildings[id] = siteID
 	return nil
 }
 
-func (f *fakeStore) FloorMetaOf(_ context.Context, id string) (*store.FloorMeta, error) {
+func (f *fakeStore) FloorMetaOf(ctx context.Context, id string) (*store.FloorMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fl, ok := f.floors[id]
-	if !ok {
+	if !ok || f.floorHidden(ctx, id) {
 		return nil, store.ErrNotFound
 	}
 	return &store.FloorMeta{ID: id, BuildingID: fl.BuildingID, Name: fl.Name, Level: fl.Level,
 		Grid: store.GridSpec{OriginX: fl.OriginX, OriginY: fl.OriginY, WidthM: fl.WidthM, HeightM: fl.HeightM, CellM: fl.CellM}}, nil
 }
 
-func (f *fakeStore) SaveFloorMeta(_ context.Context, m store.FloorMeta) error {
+func (f *fakeStore) SaveFloorMeta(ctx context.Context, m store.FloorMeta) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.floorHidden(ctx, m.ID) {
+		return errRLS("floors")
+	}
 	fl, ok := f.floors[m.ID]
 	if !ok {
 		fl = store.Floor{ID: m.ID, Version: 1}
@@ -103,11 +119,11 @@ func (f *fakeStore) FloorDataRange(_ context.Context, id string) (*time.Time, *t
 	return &r[0], &r[1], nil
 }
 
-func (f *fakeStore) GetGeometry(_ context.Context, id string) (*store.Geometry, error) {
+func (f *fakeStore) GetGeometry(ctx context.Context, id string) (*store.Geometry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fl, ok := f.floors[id]
-	if !ok {
+	if !ok || f.floorHidden(ctx, id) {
 		return nil, store.ErrNotFound
 	}
 	g := store.Geometry{FloorID: id, Version: max(fl.Version, 1), Walls: []floorplan.Wall{}, Zones: []floorplan.Zone{},
@@ -118,11 +134,11 @@ func (f *fakeStore) GetGeometry(_ context.Context, id string) (*store.Geometry, 
 	return &g, nil
 }
 
-func (f *fakeStore) SaveGeometry(_ context.Context, id string, version int, walls []floorplan.Wall, zones []floorplan.Zone) (int, store.GeometryChange, error) {
+func (f *fakeStore) SaveGeometry(ctx context.Context, id string, version int, walls []floorplan.Wall, zones []floorplan.Zone) (int, store.GeometryChange, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fl, ok := f.floors[id]
-	if !ok {
+	if !ok || f.floorHidden(ctx, id) {
 		return 0, store.GeometryChange{}, store.ErrNotFound
 	}
 	cur := max(fl.Version, 1)
@@ -140,10 +156,10 @@ func (f *fakeStore) SaveGeometry(_ context.Context, id string, version int, wall
 	return fl.Version, ch, nil
 }
 
-func (f *fakeStore) SavePlan(_ context.Context, id string, img floorplan.Image, _ string) (*store.PlanMeta, error) {
+func (f *fakeStore) SavePlan(ctx context.Context, id string, img floorplan.Image, _ string) (*store.PlanMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.floors[id]; !ok {
+	if _, ok := f.floors[id]; !ok || f.floorHidden(ctx, id) {
 		return nil, store.ErrNotFound
 	}
 	sum := sha256.Sum256(img.Data)
@@ -154,32 +170,32 @@ func (f *fakeStore) SavePlan(_ context.Context, id string, img floorplan.Image, 
 	return &m, nil
 }
 
-func (f *fakeStore) GetPlanMeta(_ context.Context, id string) (*store.PlanMeta, error) {
+func (f *fakeStore) GetPlanMeta(ctx context.Context, id string) (*store.PlanMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.ff().plans[id]
-	if p == nil {
+	if p == nil || f.floorHidden(ctx, id) {
 		return nil, nil
 	}
 	m := p.meta
 	return &m, nil
 }
 
-func (f *fakeStore) GetPlanImage(_ context.Context, id string) ([]byte, string, string, error) {
+func (f *fakeStore) GetPlanImage(ctx context.Context, id string) ([]byte, string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.ff().plans[id]
-	if p == nil {
+	if p == nil || f.floorHidden(ctx, id) {
 		return nil, "", "", store.ErrNotFound
 	}
 	return p.data, p.meta.ContentType, p.meta.ETag, nil
 }
 
-func (f *fakeStore) SetPlanGeoref(_ context.Context, id string, fit floorplan.Fit, points []floorplan.ControlPoint) error {
+func (f *fakeStore) SetPlanGeoref(ctx context.Context, id string, fit floorplan.Fit, points []floorplan.ControlPoint) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.ff().plans[id]
-	if p == nil {
+	if p == nil || f.floorHidden(ctx, id) {
 		return store.ErrNotFound
 	}
 	t, rms := fit.Transform, fit.RMSErrorM

@@ -8,13 +8,26 @@ import (
 	"os"
 
 	"campusvision/internal/geo"
+	"campusvision/internal/store"
 )
 
 // File is a full site description.
 type File struct {
+	// Tenant owns the site (SPEC-017 REQ-017-10). A file without one belongs to DefaultTenant.
+	Tenant    *Tenant    `json:"tenant,omitempty"`
 	Site      Site       `json:"site"`
 	Buildings []Building `json:"buildings"`
 }
+
+// Tenant names the organisation a seed file belongs to.
+type Tenant struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Timezone string `json:"timezone"`
+}
+
+// DefaultTenant owns seed files that name none: the demo campus (migration 0010).
+var DefaultTenant = Tenant{ID: "demo", Name: "Demo campus", Timezone: "UTC"}
 
 // Site is a campus.
 type Site struct {
@@ -88,6 +101,13 @@ func Load(path string) (*File, error) {
 	}
 	if f.Site.ID == "" {
 		return nil, fmt.Errorf("seed %s: site.id required", path)
+	}
+	if f.Tenant == nil {
+		t := DefaultTenant
+		f.Tenant = &t
+	}
+	if !store.TenantIDPattern.MatchString(f.Tenant.ID) || f.Tenant.Name == "" {
+		return nil, fmt.Errorf("seed %s: tenant needs an id matching %s and a name", path, store.TenantIDPattern)
 	}
 	return &f, nil
 }

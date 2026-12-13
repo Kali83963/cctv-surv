@@ -1,0 +1,13 @@
+camera_id,footage_source,name,latitude,longitude,building,floor,indoor_outdoor,mount_height_m,heading_deg,tilt_deg,lens_hfov_deg,notes
+ned-p27,NED-KHI-P27,,,,,,,,,,,
+ned-p30,NED-KHI-P30,,,,,,,,,,,
+ned-p42,NED-KHI-P42,,,,,,,,,,,
+ned-p43,NED-KHI-P43,,,,,,,,,,,
+ned-p57,NED-KHI-P57,,,,,,,,,,,
+ned-p58,NED-KHI-P58,,,,,,,,,,,
+ned-p73,NED-KHI-P73,,,,,,,,,,,
+ned-p78,NED-KHI-P78,,,,,,,,,,,
+ned-192-168-104-211-environment-1,192.168.104.211/Environment-1,,,,,,,,,,,
+ned-192-168-104-211-environment-2,192.168.104.211/Environment-2,,,,,,,,,,,
+ned-192-168-104-211-maskan-1,192.168.104.211/Maskan-1,,,,,,,,,,,
+ned-192-168-104-211-maskan-2,192.168.104.211/Maskan-2,,,,,,,,,,,

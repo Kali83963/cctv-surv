@@ -5,6 +5,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-13: M2.5 Multi-tenancy (SPEC-017, ADR-021)
+
+#### Added
+- Tenants (REQ-017-1):
+  - Migration `0010_tenants.sql` adds the table `tenants` and tenant `demo`, which owns every existing row.
+  - Platform admins use `GET /v1/tenants` and `PUT /v1/tenants/{id}` (create, rename, disable), audited as `tenant.upsert` in that tenant's log.
+  - A disabled tenant's users get 403 `tenant disabled`. Its cameras leave `ListStreamCameras` and its floors leave `ActiveFloorIDs`, and `ConfigVersion` changes so the workers reload.
+- Tenant columns (REQ-017-2): `tenant_id` on sites, buildings, floors, zones, cameras, camera_secrets, floor_plans, analysis_jobs, recordings, recording_stats and audit_log.
+  - The trigger `tenant_from_parent` gives each row its parent's tenant and refuses another.
+  - Recording segments of unknown cameras are no longer indexed.
+- Row-level security (REQ-017-3): enabled and forced on those tables and on `tenants`, with the policy `tenant_id = current_setting('app.tenant_id', true)` for role `cv_app`.
+  - `cv_app` may only read the audit log, the analytics tables and its own tenant row, and has no access to sessions.
+  - Roles `cv_app` and `cv_system` (BYPASSRLS) are created when missing.
+- Tenant-bound connections (REQ-017-4):
+  - `store.WithTenant` binds a tenant to a context. Pool hooks set `app.tenant_id` on acquire and reset it on release.
+  - `store.OpenApp` runs the pool as `cv_app`.
+  - The gateway serves requests on `DATABASE_URL` as `DB_APP_ROLE` and does system work on `SYSTEM_DATABASE_URL`.
+- Analytics through owned floors (REQ-017-5): heatmap, time-series and data-range queries require the floor to be visible in the same query.
+- Identity (REQ-017-6):
+  - The claim `cv_tenant` (one value) and the role `platform-admin` with the permission `tenants:admin`.
+  - The guard resolves the tenant: `X-CV-Tenant` for platform admins only, otherwise the claim. A missing, unknown or disabled tenant is a 403 with its reason.
+  - Sessions keep the tenant and re-read it on refresh.
+  - `GET /v1/me` adds `tenant`, `acting_from`, and `tenants` for platform admins.
+- Audit per tenant (REQ-017-8): every record carries `tenant_id`, and `GET /v1/audit` shows the caller's tenant. A platform admin acting in another tenant is recorded there with `details.acting_from`.
+- Events (REQ-017-9): `tenant_id` (field 8) on `DetectionBatch` and `Control`, set by the vision-worker. Older JSON and protobuf messages still decode.
+- Seed and dev realm (REQ-017-10):
+  - Seed files have a `tenant`, and `seed.Apply` refuses a site that belongs to another tenant.
+  - The realm gains the `cv_tenant` attribute and mapper, the role `platform-admin`, and the users `ned-admin`, `ned-viewer` and `platform`.
+- 409 `id taken` for a write to an id that another tenant uses (D5).
+- Tests:
+  - `TestTenantClaim`, `TestTenantHeaderOnlyPlatformAdmin`, `TestTenantCacheTTL` and `TestSessionKeepsTenant` (auth).
+  - `TestTenantAdmin`, `TestCrossTenant404`, `TestAuditPerTenant` and `TestMeTenant` (gateway).
+  - `TestTenantColumns`, `TestRLSIsolation` and `TestTenantConnReset` (store integration).
+  - `TestTenantIDRoundTrip` (events).
+
 ### 2026-12-08: M2.4 Floor-plan import, georeferencing and the floor editor (SPEC-016)
 
 #### Added

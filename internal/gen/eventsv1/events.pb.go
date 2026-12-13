@@ -188,8 +188,10 @@ type DetectionBatch struct {
 	// Frame time, Unix milliseconds.
 	TsMs int64 `protobuf:"varint,5,opt,name=ts_ms,json=tsMs,proto3" json:"ts_ms,omitempty"`
 	// Replay job ID; empty for live.
-	JobId         string       `protobuf:"bytes,6,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	Detections    []*Detection `protobuf:"bytes,7,rep,name=detections,proto3" json:"detections,omitempty"`
+	JobId      string       `protobuf:"bytes,6,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	Detections []*Detection `protobuf:"bytes,7,rep,name=detections,proto3" json:"detections,omitempty"`
+	// Tenant owning the floor (SPEC-017 REQ-017-9); empty from older producers.
+	TenantId      string `protobuf:"bytes,8,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -273,16 +275,25 @@ func (x *DetectionBatch) GetDetections() []*Detection {
 	return nil
 }
 
+func (x *DetectionBatch) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
 // Control is an out-of-band message on the control subject.
 type Control struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	V             uint32                 `protobuf:"varint,1,opt,name=v,proto3" json:"v,omitempty"`
-	Kind          ControlKind            `protobuf:"varint,2,opt,name=kind,proto3,enum=campusvision.events.v1.ControlKind" json:"kind,omitempty"`
-	SiteId        string                 `protobuf:"bytes,3,opt,name=site_id,json=siteId,proto3" json:"site_id,omitempty"`
-	FloorId       string                 `protobuf:"bytes,4,opt,name=floor_id,json=floorId,proto3" json:"floor_id,omitempty"`
-	JobId         string                 `protobuf:"bytes,5,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	FromMs        int64                  `protobuf:"varint,6,opt,name=from_ms,json=fromMs,proto3" json:"from_ms,omitempty"`
-	ToMs          int64                  `protobuf:"varint,7,opt,name=to_ms,json=toMs,proto3" json:"to_ms,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	V       uint32                 `protobuf:"varint,1,opt,name=v,proto3" json:"v,omitempty"`
+	Kind    ControlKind            `protobuf:"varint,2,opt,name=kind,proto3,enum=campusvision.events.v1.ControlKind" json:"kind,omitempty"`
+	SiteId  string                 `protobuf:"bytes,3,opt,name=site_id,json=siteId,proto3" json:"site_id,omitempty"`
+	FloorId string                 `protobuf:"bytes,4,opt,name=floor_id,json=floorId,proto3" json:"floor_id,omitempty"`
+	JobId   string                 `protobuf:"bytes,5,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	FromMs  int64                  `protobuf:"varint,6,opt,name=from_ms,json=fromMs,proto3" json:"from_ms,omitempty"`
+	ToMs    int64                  `protobuf:"varint,7,opt,name=to_ms,json=toMs,proto3" json:"to_ms,omitempty"`
+	// Tenant owning the floor (SPEC-017 REQ-017-9).
+	TenantId      string `protobuf:"bytes,8,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -366,6 +377,13 @@ func (x *Control) GetToMs() int64 {
 	return 0
 }
 
+func (x *Control) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
 var File_campusvision_events_v1_events_proto protoreflect.FileDescriptor
 
 const file_campusvision_events_v1_events_proto_rawDesc = "" +
@@ -378,7 +396,7 @@ const file_campusvision_events_v1_events_proto_rawDesc = "" +
 	"\bfoot_dpx\x18\x04 \x03(\x11R\afootDpx\x12\x19\n" +
 	"\bworld_mm\x18\x05 \x03(\x11R\aworldMm\x12\x18\n" +
 	"\bvel_mm_s\x18\x06 \x03(\x11R\x06velMmS\x12\x14\n" +
-	"\x05owned\x18\a \x01(\bR\x05owned\"\xde\x01\n" +
+	"\x05owned\x18\a \x01(\bR\x05owned\"\xfb\x01\n" +
 	"\x0eDetectionBatch\x12\f\n" +
 	"\x01v\x18\x01 \x01(\rR\x01v\x12\x17\n" +
 	"\asite_id\x18\x02 \x01(\tR\x06siteId\x12\x19\n" +
@@ -388,7 +406,8 @@ const file_campusvision_events_v1_events_proto_rawDesc = "" +
 	"\x06job_id\x18\x06 \x01(\tR\x05jobId\x12A\n" +
 	"\n" +
 	"detections\x18\a \x03(\v2!.campusvision.events.v1.DetectionR\n" +
-	"detections\"\xc9\x01\n" +
+	"detections\x12\x1b\n" +
+	"\ttenant_id\x18\b \x01(\tR\btenantId\"\xe6\x01\n" +
 	"\aControl\x12\f\n" +
 	"\x01v\x18\x01 \x01(\rR\x01v\x127\n" +
 	"\x04kind\x18\x02 \x01(\x0e2#.campusvision.events.v1.ControlKindR\x04kind\x12\x17\n" +
@@ -396,7 +415,8 @@ const file_campusvision_events_v1_events_proto_rawDesc = "" +
 	"\bfloor_id\x18\x04 \x01(\tR\afloorId\x12\x15\n" +
 	"\x06job_id\x18\x05 \x01(\tR\x05jobId\x12\x17\n" +
 	"\afrom_ms\x18\x06 \x01(\x03R\x06fromMs\x12\x13\n" +
-	"\x05to_ms\x18\a \x01(\x03R\x04toMs*E\n" +
+	"\x05to_ms\x18\a \x01(\x03R\x04toMs\x12\x1b\n" +
+	"\ttenant_id\x18\b \x01(\tR\btenantId*E\n" +
 	"\vControlKind\x12\x1c\n" +
 	"\x18CONTROL_KIND_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14CONTROL_KIND_JOB_END\x10\x01B-Z+campusvision/internal/gen/eventsv1;eventsv1b\x06proto3"

@@ -239,7 +239,7 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 	ids := []string{o.floor}
 	if o.floor == "" {
 		var err error
-		if ids, err = st.ListFloorIDs(ctx); err != nil {
+		if ids, err = st.ActiveFloorIDs(ctx); err != nil { // disabled tenants' floors stop (REQ-017-1)
 			return nil, nil, err
 		}
 	}
@@ -253,7 +253,8 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 		if err != nil {
 			return nil, nil, fmt.Errorf("floor %s walls: %w", id, err)
 		}
-		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, Grid: fl.Grid(), Walls: walls, DetectorInputPx: o.detectorInputPx}
+		spec := pipeline.FloorSpec{SiteID: fl.SiteID, FloorID: fl.ID, TenantID: fl.TenantID, Grid: fl.Grid(), Walls: walls,
+			DetectorInputPx: o.detectorInputPx}
 		for _, z := range fl.Zones {
 			spec.Zones = append(spec.Zones, pipeline.ZoneSpec{ID: z.ID, Name: z.Name, Kind: z.Kind, Capacity: z.Capacity, Poly: z.Polygon()})
 		}
@@ -276,7 +277,8 @@ func loadFloors(ctx context.Context, st *store.Store, o options) ([]*pipeline.Fl
 		}
 		for _, c := range fl.Cameras {
 			if cam, ok := f.Real[c.ID]; ok {
-				targets[c.ID] = detectTarget{siteID: fl.SiteID, floorID: fl.ID, cam: cam, imageW: c.ImageW, imageH: c.ImageH, fps: c.AnalyticsFPS}
+				targets[c.ID] = detectTarget{siteID: fl.SiteID, floorID: fl.ID, tenantID: fl.TenantID, cam: cam, imageW: c.ImageW,
+					imageH: c.ImageH, fps: c.AnalyticsFPS}
 			}
 		}
 		slog.Info("floor ready", "floor", id, "simulated", len(f.Cameras), "real", len(f.Real), "owned_cells", f.Own.CoveredCells())
@@ -394,7 +396,7 @@ func runReplay(ctx context.Context, st *store.Store, js jetstream.JetStream, f *
 		return fmt.Errorf("timed out waiting for publish acks")
 	}
 	ctl, err := events.EncodeControl(events.Control{V: events.SchemaVersion, Kind: events.ControlJobEnd, SiteID: f.SiteID,
-		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli()}, o.format)
+		FloorID: f.FloorID, JobID: jobID, FromMS: o.from.UnixMilli(), ToMS: o.to.UnixMilli(), TenantID: f.TenantID}, o.format)
 	if err != nil {
 		return err
 	}

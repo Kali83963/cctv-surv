@@ -51,6 +51,8 @@ func TestRolePermissionMatrix(t *testing.T) {
 	all := []string{"viewer", "operator", "security", "admin"}
 	want := map[string][]string{
 		"GET /v1/me":                        all,
+		"GET /v1/tenants":                   {}, // platform-admin only (TestTenantAdmin)
+		"PUT /v1/tenants/{id}":              {},
 		"GET /v1/sites":                     all,
 		"GET /v1/floors/{id}":               all,
 		"GET /v1/floors/{id}/coverage":      all,

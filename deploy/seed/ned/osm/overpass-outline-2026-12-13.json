@@ -1,0 +1,47 @@
+{
+  "version": 0.6,
+  "generator": "Overpass API 0.7.62.11 87bfad18",
+  "osm3s": {
+    "timestamp_osm_base": "2026-12-13T17:01:49Z",
+    "copyright": "The data included in this document is from www.openstreetmap.org. The data is made available under ODbL."
+  },
+  "elements": [
+
+{
+  "type": "way",
+  "id": 288310364,
+  "bounds": {
+    "minlat": 24.9289879,
+    "minlon": 67.1092182,
+    "maxlat": 24.9364543,
+    "maxlon": 67.1175867
+  },
+  "tags": {
+    "addr:city": "Karachi",
+    "addr:street": "University Road",
+    "amenity": "university",
+    "contact:website": "http://www.neduet.edu.pk/contactus/index.html",
+    "fax": "+92-21- 99261255",
+    "name": "NED University of Engineering & Technology",
+    "name:en": "NED UET",
+    "phone": "+92-21-99261261",
+    "website": "https://www.neduet.edu.pk/"
+  }
+},
+{
+  "type": "way",
+  "id": 383739782,
+  "bounds": {
+    "minlat": 24.9291213,
+    "minlon": 67.1128319,
+    "maxlat": 24.9309931,
+    "maxlon": 67.1150028
+  },
+  "tags": {
+    "amenity": "university",
+    "name": "NED Ground"
+  }
+}
+
+  ]
+}

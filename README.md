@@ -65,6 +65,11 @@ Users are limited to the sites or buildings in their `cv_scope` attribute (`*`, 
 | `security` | `security-dev` | security | `*` |
 | `admin` | `admin-dev` | admin | `*` |
 | `viewer-science` | `viewer-science-dev` | viewer | `building:science` (sees nothing in the demo) |
+| `ned-admin` | `ned-admin-dev` | admin, tenant `ned` | `*` |
+| `ned-viewer` | `ned-viewer-dev` | viewer, tenant `ned` | `*` |
+| `platform` | `platform-dev` | platform-admin and admin, tenant `demo` | `*` |
+
+The users above `ned-admin` belong to tenant `demo`.
 
 Other dev values:
 - Keycloak's admin console: `admin` / `admin-dev`.
@@ -227,6 +232,15 @@ Each cell belongs to the camera that shows it best, and the vision-worker counts
 | Variable | Service | Default | Purpose |
 |---|---|---|---|
 | `DETECTOR_INPUT_PX` | api-gateway, vision-worker | `640` | The detector's input size. Set it in the shared environment so ownership and the quality layer agree |
+
+## Tenants (SPEC-017)
+
+One deployment serves several organisations. Each user belongs to one tenant: the Keycloak user attribute `cv_tenant`, which reaches the token as the claim `cv_tenant`. A user sees and changes only its tenant's sites, buildings, floors, cameras, recordings, jobs and audit records. Another tenant's ids answer 404. Writing an id that another tenant already uses answers 409 `id taken`, so prefix ids per tenant (`ned-…`).
+- **Database.** Every configuration table has a `tenant_id`, and Postgres row-level security enforces it. The gateway's requests run as the role `cv_app` with the request's tenant in the setting `app.tenant_id`. Migrations, the seed, sessions, the audit log, the relay sync and the workers use the system connection, which serves every tenant.
+- **Configuration.** `DATABASE_URL` is the connection for requests. The gateway switches it to `DB_APP_ROLE` (default `cv_app`). `SYSTEM_DATABASE_URL` (default `DATABASE_URL`) is the system connection. In production, give `cv_app` its own login without superuser rights.
+- **Platform admins** (role `platform-admin`) manage tenants with `GET /v1/tenants` and `PUT /v1/tenants/{id}` (`{"name", "timezone", "disabled"}`). They act in another tenant by sending `X-CV-Tenant: <id>`. That tenant's audit log then records the request with `details.acting_from`. Anyone else sending the header gets 403.
+- **Disabled tenants.** A disabled tenant's users get 403 `tenant disabled`, at once on the gateway that made the change and within 30 s on the others. Its cameras stop being processed and recorded at the workers' next configuration poll (15 s).
+- **Seed files** name their tenant: `"tenant": {"id", "name", "timezone"}`. A file without one belongs to `demo`.
 
 ## Floor plans and the floor editor (SPEC-016)
 

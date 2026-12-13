@@ -38,7 +38,7 @@ Branch `m1-real-cameras`. Goal: ingest real IP cameras through a relay, onboard 
 
 ## M2: MVP for one pilot building, phase 1 🚧
 
-Branches `m2-auth` (merged, PR #2), `m2-recording` (merged, PR #3), `m2-coverage-quality` (merged, PR #4), `m2-floor-plans`.
+Branches `m2-auth` (merged, PR #2), `m2-recording` (merged, PR #3), `m2-coverage-quality` (merged, PR #4), `m2-floor-plans`, `m2-tenants-ned`.
 
 | # | Task | Spec | Status |
 |---|---|---|---|
@@ -46,10 +46,12 @@ Branches `m2-auth` (merged, PR #2), `m2-recording` (merged, PR #3), `m2-coverage
 | 2.2 | Recording service: MediaMTX fMP4 segments, `recorder-index`, retention, per-camera policy (ADR-018) | [SPEC-014](specs/SPEC-014-recording-service.md) | ✅ verified 2026-12-08 |
 | 2.3 | Wall occlusion in the FOV, detection-quality layer, ownership by image detail (ADR-019) | [SPEC-015](specs/SPEC-015-occlusion-quality.md) | ✅ implemented 2026-12-08 |
 | 2.4 | Floor-plan import (PNG/JPEG, GeoJSON, DXF), georeferencing, floor editor (ADR-020) | [SPEC-016](specs/SPEC-016-floor-plans.md) | ✅ implemented 2026-12-08 |
+| 2.5 | Multi-tenancy: `tenant_id`, row-level security, tenant claim (ADR-021, brought forward from M5) | [SPEC-017](specs/SPEC-017-multi-tenancy.md) | ✅ implemented 2026-12-13 (branch `m2-tenants-ned`) |
+| 2.6 | React + MapLibre + deck.gl web app, replacing the prototype UI (ADR-021) | [SPEC-018](specs/SPEC-018-web-app.md) | 📝 spec drafted 2026-12-13 |
+| 2.7 | NED University tenant: campus map from OSM, footage index, analysis jobs and playback (ADR-021, file import brought forward from M3) | [SPEC-019](specs/SPEC-019-ned-campus-footage.md) | 📝 spec drafted 2026-12-13 |
 
 Remaining M2 work:
 
-- React + MapLibre + deck.gl UI (replaces the prototype UI, ADR-005)
 - Split api-gateway into map-service / camera-registry / heatmap-service (ADR-003)
 - Helm charts, k3s edge bundle
 

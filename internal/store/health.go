@@ -59,11 +59,12 @@ type StreamCamera struct {
 	Timezone               string
 }
 
-// ListStreamCameras returns every non-simulated camera with a stream URL. REQ-009-2, REQ-009-6
+// ListStreamCameras returns every non-simulated camera with a stream URL, except those of
+// disabled tenants. REQ-009-2, REQ-009-6, REQ-017-1
 func (s *Store) ListStreamCameras(ctx context.Context) ([]StreamCamera, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT c.id, c.floor_id, c.stream_url, c.recording_mode, c.recording_schedule,
 			c.recording_retention_days, COALESCE(s.timezone, 'UTC')
-		FROM cameras c LEFT JOIN sites s ON s.id = c.site_id
+		FROM cameras c LEFT JOIN sites s ON s.id = c.site_id JOIN tenants t ON t.id = c.tenant_id AND t.disabled_at IS NULL
 		WHERE NOT c.simulated AND c.stream_url <> '' ORDER BY c.id`)
 	if err != nil {
 		return nil, err

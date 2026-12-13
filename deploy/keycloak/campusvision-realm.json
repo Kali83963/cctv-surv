@@ -14,7 +14,7 @@
         "subComponents": {},
         "config": {
           "kc.user.profile.config": [
-            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"cv_scope\",\"displayName\":\"Campus Vision scope (*, site:<id>, building:<id>)\",\"permissions\":{\"view\":[\"admin\"],\"edit\":[\"admin\"]},\"multivalued\":true}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
+            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"cv_scope\",\"displayName\":\"Campus Vision scope (*, site:<id>, building:<id>)\",\"permissions\":{\"view\":[\"admin\"],\"edit\":[\"admin\"]},\"multivalued\":true},{\"name\":\"cv_tenant\",\"displayName\":\"Campus Vision tenant (one tenant id, e.g. demo or ned)\",\"permissions\":{\"view\":[\"admin\"],\"edit\":[\"admin\"]},\"multivalued\":false}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
           ]
         }
       }
@@ -38,6 +38,10 @@
         {
           "name": "admin",
           "description": "Everything: camera configuration, calibration, ONVIF, audit log"
+        },
+        {
+          "name": "platform-admin",
+          "description": "Manages tenants and may act in any tenant (X-CV-Tenant); grants nothing inside a tenant by itself"
         }
       ]
     }
@@ -89,6 +93,21 @@
             "userinfo.token.claim": "true",
             "introspection.token.claim": "true"
           }
+        },
+        {
+          "name": "cv_tenant",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "cv_tenant",
+            "claim.name": "cv_tenant",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
         }
       ]
     }
@@ -104,6 +123,9 @@
       "attributes": {
         "cv_scope": [
           "*"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "credentials": [
@@ -129,6 +151,9 @@
       "attributes": {
         "cv_scope": [
           "*"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "credentials": [
@@ -154,6 +179,9 @@
       "attributes": {
         "cv_scope": [
           "*"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "credentials": [
@@ -179,6 +207,9 @@
       "attributes": {
         "cv_scope": [
           "*"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "credentials": [
@@ -204,6 +235,9 @@
       "attributes": {
         "cv_scope": [
           "building:science"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "credentials": [
@@ -220,12 +254,100 @@
       }
     },
     {
+      "username": "ned-admin",
+      "enabled": true,
+      "email": "ned-admin@campus.test",
+      "emailVerified": true,
+      "firstName": "Nadia",
+      "lastName": "Dev",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ],
+        "cv_tenant": [
+          "ned"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "ned-admin-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "admin"
+        ]
+      }
+    },
+    {
+      "username": "ned-viewer",
+      "enabled": true,
+      "email": "ned-viewer@campus.test",
+      "emailVerified": true,
+      "firstName": "Nabil",
+      "lastName": "Dev",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ],
+        "cv_tenant": [
+          "ned"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "ned-viewer-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "viewer"
+        ]
+      }
+    },
+    {
+      "username": "platform",
+      "enabled": true,
+      "email": "platform@campus.test",
+      "emailVerified": true,
+      "firstName": "Pat",
+      "lastName": "Dev",
+      "attributes": {
+        "cv_scope": [
+          "*"
+        ],
+        "cv_tenant": [
+          "demo"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "platform-dev",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "campus-vision": [
+          "platform-admin",
+          "admin"
+        ]
+      }
+    },
+    {
       "username": "service-account-campus-vision",
       "enabled": true,
       "serviceAccountClientId": "campus-vision",
       "attributes": {
         "cv_scope": [
           "*"
+        ],
+        "cv_tenant": [
+          "demo"
         ]
       },
       "clientRoles": {

@@ -1,6 +1,6 @@
 // Package authtest is a minimal in-process OIDC provider for tests (SPEC-013): discovery, JWKS,
 // and a token endpoint for the authorization-code (with PKCE) and refresh-token grants.
-// Tokens are shaped like Keycloak's (resource_access.<client>.roles, cv_scope, typ).
+// Tokens are shaped like Keycloak's (resource_access.<client>.roles, cv_scope, cv_tenant, typ).
 package authtest
 
 import (
@@ -26,6 +26,7 @@ type User struct {
 	Name     string
 	Roles    []string
 	Scope    []string
+	Tenant   string // the cv_tenant claim; empty: none (SPEC-017)
 }
 
 // IdP is the fake provider.
@@ -93,6 +94,9 @@ func (p *IdP) Claims(u *User) map[string]any {
 	}
 	if u.Scope != nil {
 		c["cv_scope"] = u.Scope
+	}
+	if u.Tenant != "" {
+		c["cv_tenant"] = u.Tenant
 	}
 	return c
 }

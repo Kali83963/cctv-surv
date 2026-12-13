@@ -21,6 +21,7 @@ type AuthSession struct {
 	Name            string
 	Roles           []string
 	Scope           []string
+	Tenant          string // the cv_tenant claim (SPEC-017 REQ-017-6)
 	Sealed          []byte
 	SealNonce       []byte
 	AccessExpiresAt time.Time
@@ -31,18 +32,19 @@ type AuthSession struct {
 // CreateSession inserts a session.
 func (s *Store) CreateSession(ctx context.Context, a *AuthSession) error {
 	_, err := s.Pool.Exec(ctx, `INSERT INTO auth_sessions(id_hash, subject, username, name, roles, scope, sealed, seal_nonce,
-			access_expires_at, created_at, last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			access_expires_at, created_at, last_seen_at, tenant) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		a.IDHash, a.Subject, a.Username, a.Name, nonNil(a.Roles), nonNil(a.Scope), a.Sealed, a.SealNonce,
-		a.AccessExpiresAt, a.CreatedAt, a.LastSeenAt)
+		a.AccessExpiresAt, a.CreatedAt, a.LastSeenAt, a.Tenant)
 	return err
 }
 
 // GetSession returns the session with the cookie hash, or ErrNotFound.
 func (s *Store) GetSession(ctx context.Context, idHash []byte) (*AuthSession, error) {
 	a := AuthSession{IDHash: idHash}
-	err := s.Pool.QueryRow(ctx, `SELECT subject, username, name, roles, scope, sealed, seal_nonce, access_expires_at, created_at, last_seen_at
-		FROM auth_sessions WHERE id_hash=$1`, idHash).
-		Scan(&a.Subject, &a.Username, &a.Name, &a.Roles, &a.Scope, &a.Sealed, &a.SealNonce, &a.AccessExpiresAt, &a.CreatedAt, &a.LastSeenAt)
+	err := s.Pool.QueryRow(ctx, `SELECT subject, username, name, roles, scope, sealed, seal_nonce, access_expires_at, created_at,
+			last_seen_at, tenant FROM auth_sessions WHERE id_hash=$1`, idHash).
+		Scan(&a.Subject, &a.Username, &a.Name, &a.Roles, &a.Scope, &a.Sealed, &a.SealNonce, &a.AccessExpiresAt, &a.CreatedAt,
+			&a.LastSeenAt, &a.Tenant)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -52,8 +54,8 @@ func (s *Store) GetSession(ctx context.Context, idHash []byte) (*AuthSession, er
 // UpdateSession stores refreshed tokens, identity, roles and scope, and the last-seen time.
 func (s *Store) UpdateSession(ctx context.Context, a *AuthSession) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE auth_sessions SET username=$2, name=$3, roles=$4, scope=$5, sealed=$6, seal_nonce=$7,
-			access_expires_at=$8, last_seen_at=$9 WHERE id_hash=$1`,
-		a.IDHash, a.Username, a.Name, nonNil(a.Roles), nonNil(a.Scope), a.Sealed, a.SealNonce, a.AccessExpiresAt, a.LastSeenAt)
+			access_expires_at=$8, last_seen_at=$9, tenant=$10 WHERE id_hash=$1`,
+		a.IDHash, a.Username, a.Name, nonNil(a.Roles), nonNil(a.Scope), a.Sealed, a.SealNonce, a.AccessExpiresAt, a.LastSeenAt, a.Tenant)
 	return err
 }
 
@@ -95,6 +97,9 @@ type AuditRecord struct {
 	Outcome   string          `json:"outcome"`
 	ClientIP  string          `json:"client_ip"`
 	Details   json.RawMessage `json:"details"`
+	// TenantID is the tenant whose log holds the record; empty for platform events such as a
+	// failed sign-in (SPEC-017 REQ-017-8).
+	TenantID string `json:"tenant_id,omitempty"`
 }
 
 // Audit outcomes.
@@ -104,7 +109,8 @@ const (
 	OutcomeError  = "error"
 )
 
-// WriteAudit appends a record. A zero TS means now.
+// WriteAudit appends a record. A zero TS means now. The record's TenantID, or else the tenant
+// bound to ctx, names the tenant's log.
 func (s *Store) WriteAudit(ctx context.Context, r AuditRecord) error {
 	if len(r.Details) == 0 {
 		r.Details = json.RawMessage(`{}`)
@@ -113,9 +119,12 @@ func (s *Store) WriteAudit(ctx context.Context, r AuditRecord) error {
 	if !r.TS.IsZero() {
 		ts = &r.TS
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO audit_log(ts, actor_sub, actor_name, action, resource, outcome, client_ip, details)
-		VALUES (COALESCE($1, now()), $2, $3, $4, $5, $6, $7, $8)`,
-		ts, r.ActorSub, r.ActorName, r.Action, r.Resource, r.Outcome, r.ClientIP, r.Details)
+	if r.TenantID == "" {
+		r.TenantID = TenantFrom(ctx)
+	}
+	_, err := s.Pool.Exec(ctx, `INSERT INTO audit_log(ts, actor_sub, actor_name, action, resource, outcome, client_ip, details, tenant_id)
+		VALUES (COALESCE($1, now()), $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))`,
+		ts, r.ActorSub, r.ActorName, r.Action, r.Resource, r.Outcome, r.ClientIP, r.Details, r.TenantID)
 	return err
 }
 
@@ -132,8 +141,8 @@ func (s *Store) ListAudit(ctx context.Context, f AuditFilter) ([]AuditRecord, er
 	if f.Limit <= 0 || f.Limit > 1000 {
 		f.Limit = 100
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id, ts, actor_sub, actor_name, action, resource, outcome, client_ip, details
-		FROM audit_log WHERE ts >= $1 AND ts < $2
+	rows, err := s.Pool.Query(ctx, `SELECT id, ts, actor_sub, actor_name, action, resource, outcome, client_ip, details,
+			COALESCE(tenant_id, '') FROM audit_log WHERE ts >= $1 AND ts < $2
 		  AND ($3 = '' OR actor_sub = $3 OR actor_name = $3) AND ($4 = '' OR action = $4)
 		ORDER BY ts DESC, id DESC LIMIT $5`, f.From, f.To, f.Actor, f.Action, f.Limit)
 	if err != nil {
@@ -143,7 +152,7 @@ func (s *Store) ListAudit(ctx context.Context, f AuditFilter) ([]AuditRecord, er
 	out := []AuditRecord{}
 	for rows.Next() {
 		var r AuditRecord
-		if err := rows.Scan(&r.ID, &r.TS, &r.ActorSub, &r.ActorName, &r.Action, &r.Resource, &r.Outcome, &r.ClientIP, &r.Details); err != nil {
+		if err := rows.Scan(&r.ID, &r.TS, &r.ActorSub, &r.ActorName, &r.Action, &r.Resource, &r.Outcome, &r.ClientIP, &r.Details, &r.TenantID); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

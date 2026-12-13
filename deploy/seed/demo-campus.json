@@ -1,4 +1,5 @@
 {
+  "tenant": { "id": "demo", "name": "Demo campus", "timezone": "UTC" },
   "site": { "id": "main-campus", "name": "Main Campus", "timezone": "UTC" },
   "buildings": [
     {

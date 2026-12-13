@@ -53,7 +53,7 @@ func fixed(v, scale float64) int32 {
 
 func toPB(b DetectionBatch) *eventsv1.DetectionBatch {
 	pb := &eventsv1.DetectionBatch{V: uint32(b.V), SiteId: b.SiteID, FloorId: b.FloorID, CameraId: b.CameraID,
-		TsMs: b.TS, JobId: b.JobID, Detections: make([]*eventsv1.Detection, len(b.Detections))}
+		TsMs: b.TS, JobId: b.JobID, TenantId: b.TenantID, Detections: make([]*eventsv1.Detection, len(b.Detections))}
 	for i, d := range b.Detections {
 		pb.Detections[i] = &eventsv1.Detection{
 			TrackId:      d.TrackID,
@@ -79,7 +79,7 @@ func vals(xs []int32, n int, scale float64) []float64 {
 
 func fromPB(pb *eventsv1.DetectionBatch) DetectionBatch {
 	b := DetectionBatch{V: int(pb.GetV()), SiteID: pb.GetSiteId(), FloorID: pb.GetFloorId(), CameraID: pb.GetCameraId(),
-		TS: pb.GetTsMs(), JobID: pb.GetJobId(), Detections: make([]Detection, len(pb.GetDetections()))}
+		TS: pb.GetTsMs(), JobID: pb.GetJobId(), TenantID: pb.GetTenantId(), Detections: make([]Detection, len(pb.GetDetections()))}
 	for i, d := range pb.GetDetections() {
 		bb, ft, w, v := vals(d.GetBboxDpx(), 4, 10), vals(d.GetFootDpx(), 2, 10), vals(d.GetWorldMm(), 2, 1000), vals(d.GetVelMmS(), 2, 1000)
 		b.Detections[i] = Detection{
@@ -129,7 +129,7 @@ func EncodeControl(c Control, f Format) ([]byte, error) {
 		return nil, fmt.Errorf("unknown control kind %q", c.Kind)
 	}
 	return proto.Marshal(&eventsv1.Control{V: uint32(c.V), Kind: k, SiteId: c.SiteID, FloorId: c.FloorID,
-		JobId: c.JobID, FromMs: c.FromMS, ToMs: c.ToMS})
+		JobId: c.JobID, FromMs: c.FromMS, ToMs: c.ToMS, TenantId: c.TenantID})
 }
 
 // DecodeControl parses a control message, choosing the format by content type. REQ-007-3
@@ -144,7 +144,7 @@ func DecodeControl(contentType string, data []byte) (Control, error) {
 		return c, err
 	}
 	c = Control{V: int(pb.GetV()), SiteID: pb.GetSiteId(), FloorID: pb.GetFloorId(), JobID: pb.GetJobId(),
-		FromMS: pb.GetFromMs(), ToMS: pb.GetToMs()}
+		FromMS: pb.GetFromMs(), ToMS: pb.GetToMs(), TenantID: pb.GetTenantId()}
 	for k, v := range kindToPB {
 		if v == pb.GetKind() {
 			c.Kind = k

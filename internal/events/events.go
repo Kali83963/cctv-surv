@@ -53,6 +53,7 @@ type DetectionBatch struct {
 	TS         int64       `json:"ts_ms"`
 	JobID      string      `json:"job_id,omitempty"`
 	Detections []Detection `json:"detections"`
+	TenantID   string      `json:"tenant_id,omitempty"` // SPEC-017 REQ-017-9
 }
 
 // Control kinds.
@@ -60,13 +61,14 @@ const ControlJobEnd = "job_end"
 
 // Control is an out-of-band message on the control subject.
 type Control struct {
-	V       int    `json:"v"`
-	Kind    string `json:"kind"`
-	SiteID  string `json:"site_id"`
-	FloorID string `json:"floor_id"`
-	JobID   string `json:"job_id"`
-	FromMS  int64  `json:"from_ms"`
-	ToMS    int64  `json:"to_ms"`
+	V        int    `json:"v"`
+	Kind     string `json:"kind"`
+	SiteID   string `json:"site_id"`
+	FloorID  string `json:"floor_id"`
+	JobID    string `json:"job_id"`
+	FromMS   int64  `json:"from_ms"`
+	ToMS     int64  `json:"to_ms"`
+	TenantID string `json:"tenant_id,omitempty"` // SPEC-017 REQ-017-9
 }
 
 // ZoneCount is a zone's occupancy in a live frame.

@@ -116,7 +116,8 @@ func (s *Store) FloorDataRange(ctx context.Context, floorID string) (oldest, new
 		UNION ALL SELECT min(bucket), max(bucket) FROM floor_frames_1m WHERE floor_id=$1
 		UNION ALL SELECT min(ts), max(ts) FROM occupancy_1s WHERE floor_id=$1
 		UNION ALL SELECT min(ts), max(ts) FROM zone_occupancy_1s WHERE floor_id=$1
-		UNION ALL SELECT min(ts), max(ts) FROM floor_frames_1s WHERE floor_id=$1) t`, floorID).Scan(&oldest, &newest)
+		UNION ALL SELECT min(ts), max(ts) FROM floor_frames_1s WHERE floor_id=$1) t
+		WHERE EXISTS (SELECT 1 FROM floors WHERE id=$1)`, floorID).Scan(&oldest, &newest)
 	return oldest, newest, err
 }
 

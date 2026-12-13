@@ -37,10 +37,12 @@ type apiStore interface {
 	GetPlanImage(ctx context.Context, floorID string) ([]byte, string, string, error)
 }
 
-// API holds the HTTP handlers.
+// API holds the HTTP handlers. st and the services over it run as cv_app: row-level security
+// limits them to the request's tenant (SPEC-017). tenants is the system connection.
 type API struct {
-	st  apiStore
-	svc *mapsvc.Service
+	st      apiStore
+	tenants tenantAdmin
+	svc     *mapsvc.Service
 	// floors edits sites, buildings, floors, plans and geometry (SPEC-016).
 	floors *mapsvc.Floors
 	hub    *hub
@@ -68,6 +70,8 @@ type route struct {
 func (a *API) routeTable() []route {
 	return []route{
 		{"GET /v1/me", auth.Authenticated, a.me},
+		{"GET /v1/tenants", auth.TenantsAdmin, a.listTenants},
+		{"PUT /v1/tenants/{id}", auth.TenantsAdmin, a.putTenant},
 		{"GET /v1/sites", auth.AggregatesRead, a.listSites},
 		{"GET /v1/floors/{id}", auth.AggregatesRead, a.getFloor},
 		{"GET /v1/floors/{id}/coverage", auth.AggregatesRead, a.getCoverage},
@@ -193,7 +197,7 @@ func errorKind(err error) string {
 		return "too large"
 	case errors.Is(err, mapsvc.ErrInvalid):
 		return "invalid request"
-	case errors.Is(err, mapsvc.ErrConflict):
+	case errors.Is(err, mapsvc.ErrConflict), store.IDTaken(err):
 		return "conflict"
 	case errors.As(err, &se):
 		return se.msg
@@ -203,12 +207,14 @@ func errorKind(err error) string {
 
 // ---- handlers ----
 
-// REQ-013-4: GET /v1/me, the caller's identity and permissions for the UI.
+// REQ-013-4: GET /v1/me, the caller's identity and permissions for the UI; REQ-017-6 its tenant.
 func (a *API) me(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
-	writeJSON(w, http.StatusOK, map[string]any{"subject": p.Subject, "username": p.Username, "name": p.Name,
+	out := map[string]any{"subject": p.Subject, "username": p.Username, "name": p.Name,
 		"roles": p.Roles, "permissions": p.Permissions(), "scope": p.Scope.Strings(), "method": p.Method,
-		"auth_mode": a.auth.Mode()})
+		"auth_mode": a.auth.Mode()}
+	err := a.meTenant(r, p, out)
+	respond(w, out, err)
 }
 
 // REQ-003-2; REQ-013-5 filtered to the caller's scope.
@@ -677,6 +683,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, mapsvc.ErrConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case store.IDTaken(err): // SPEC-017 D5: says only that the id is in use somewhere
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "id taken"})
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	default:

@@ -24,17 +24,11 @@ type Store struct {
 	Pool *pgxpool.Pool
 }
 
-// Open connects to Postgres.
+// Open connects to Postgres as the login role. The services that serve every tenant use it
+// (SPEC-017 D2); a tenant bound to the context (WithTenant) still sets app.tenant_id, which
+// column defaults read.
 func Open(ctx context.Context, dsn string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		return nil, err
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("postgres ping: %w", err)
-	}
-	return &Store{Pool: pool}, nil
+	return open(ctx, dsn, "")
 }
 
 // Close releases the pool.

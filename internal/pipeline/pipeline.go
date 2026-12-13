@@ -145,6 +145,7 @@ type ZoneSpec struct {
 // FloorSpec is everything needed to run a floor.
 type FloorSpec struct {
 	SiteID, FloorID string
+	TenantID        string // stamped on every batch (SPEC-017 REQ-017-9)
 	Grid            geo.Grid
 	Zones           []ZoneSpec
 	Cameras         []CameraSpec
@@ -157,6 +158,7 @@ type FloorSpec struct {
 // Floor runs all cameras of one floor against one simulated world.
 type Floor struct {
 	SiteID, FloorID string
+	TenantID        string
 	World           *sim.World
 	Cameras         []*Camera          // simulated, driven by Tick
 	Real            map[string]*Camera // real cameras with a detector, driven by Observe
@@ -192,7 +194,7 @@ func NewSimFloor(spec FloorSpec, seed int64, scale float64, noise sim.Noise) (*F
 			entrances = append(entrances, z.Poly.Centroid())
 		}
 	}
-	f := &Floor{SiteID: spec.SiteID, FloorID: spec.FloorID, Real: map[string]*Camera{}}
+	f := &Floor{SiteID: spec.SiteID, FloorID: spec.FloorID, TenantID: spec.TenantID, Real: map[string]*Camera{}}
 	if len(zones) > 0 {
 		f.World = sim.NewWorld(seed, zones, entrances, scale)
 	}
@@ -237,7 +239,9 @@ func (f *Floor) Tick(ts time.Time, dt float64, jobID string) ([]events.Detection
 		if err != nil {
 			return nil, fmt.Errorf("camera %s: %w", c.ID, err)
 		}
-		out = append(out, Batch(f.SiteID, f.FloorID, c.ID, ts, jobID, dets))
+		b := Batch(f.SiteID, f.FloorID, c.ID, ts, jobID, dets)
+		b.TenantID = f.TenantID
+		out = append(out, b)
 	}
 	return out, nil
 }

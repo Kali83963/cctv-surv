@@ -55,6 +55,7 @@ type Auth struct {
 	sessions SessionStore
 	box      *secrets.Box
 	audit    Auditor
+	tenants  *tenantCache // nil: tenants are not looked up (SPEC-017)
 	now      func() time.Time
 	log      *slog.Logger
 
@@ -136,7 +137,16 @@ type tokenClaims struct {
 	ResourceAccess map[string]struct {
 		Roles []string `json:"roles"`
 	} `json:"resource_access"`
-	Scope stringList `json:"cv_scope"`
+	Scope  stringList `json:"cv_scope"`
+	Tenant stringList `json:"cv_tenant"`
+}
+
+// tenantClaim is the user's tenant: exactly one value, else none (a user belongs to one tenant).
+func tenantClaim(v stringList) string {
+	if len(v) != 1 {
+		return ""
+	}
+	return strings.TrimSpace(v[0])
 }
 
 // verifyAccess validates a JWT access token (REQ-013-3) and returns its principal.
@@ -157,12 +167,17 @@ func (a *Auth) verifyAccess(ctx context.Context, raw string) (*Principal, error)
 		return nil, errors.New("token has no subject")
 	}
 	return &Principal{Subject: c.Subject, Username: c.Username, Name: c.Name,
-		Roles: knownRoles(c.ResourceAccess[a.cfg.ClientID].Roles), Scope: ParseScope(c.Scope), Expires: tok.Expiry}, nil
+		Roles: knownRoles(c.ResourceAccess[a.cfg.ClientID].Roles), Tenant: tenantClaim(c.Tenant), Scope: ParseScope(c.Scope),
+		Expires: tok.Expiry}, nil
 }
+
+// DevTenant is the tenant of the AUTH_MODE=off principal; as a platform admin it may name
+// another with TenantHeader.
+const DevTenant = "demo"
 
 func devPrincipal() *Principal {
 	return &Principal{Subject: "dev-anonymous", Username: "dev-anonymous", Name: "Development (AUTH_MODE=off)",
-		Roles: append([]string(nil), AllRoles...), Scope: Scope{All: true}, Method: MethodOff}
+		Roles: append([]string(nil), AllRoles...), Tenant: DevTenant, Scope: Scope{All: true}, Method: MethodOff}
 }
 
 // Authenticate returns the request's principal: a bearer token if an Authorization header is
@@ -228,7 +243,7 @@ func (a *Auth) sessionPrincipal(w http.ResponseWriter, r *http.Request, cookie s
 			return nil, err
 		}
 	}
-	return &Principal{Subject: s.Subject, Username: s.Username, Name: s.Name, Roles: knownRoles(s.Roles),
+	return &Principal{Subject: s.Subject, Username: s.Username, Name: s.Name, Roles: knownRoles(s.Roles), Tenant: s.Tenant,
 		Scope: ParseScope(s.Scope), Expires: s.AccessExpiresAt, Method: MethodSession}, nil
 }
 
@@ -256,7 +271,8 @@ func (a *Auth) open(cookie []byte, s *store.AuthSession) (sealedTokens, error) {
 	return t, err
 }
 
-// refresh gets a new access token and re-reads roles and scope from it (REQ-013-2).
+// refresh gets a new access token and re-reads roles, scope and tenant from it (REQ-013-2,
+// REQ-017-6).
 func (a *Auth) refresh(ctx context.Context, cookie []byte, s *store.AuthSession) error {
 	t, err := a.open(cookie, s)
 	if err != nil {
@@ -286,7 +302,7 @@ func (a *Auth) refresh(ctx context.Context, cookie []byte, s *store.AuthSession)
 	if s.Sealed, s.SealNonce, err = a.seal(cookie, t); err != nil {
 		return err
 	}
-	s.Username, s.Name, s.Roles, s.Scope = p.Username, p.Name, p.Roles, p.Scope.Strings()
+	s.Username, s.Name, s.Roles, s.Scope, s.Tenant = p.Username, p.Name, p.Roles, p.Scope.Strings(), p.Tenant
 	s.AccessExpiresAt, s.LastSeenAt = p.Expires, a.now()
 	return a.sessions.UpdateSession(ctx, s)
 }
@@ -443,7 +459,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	hash := sha256.Sum256(cookie)
 	now := a.now()
 	s := &store.AuthSession{IDHash: hash[:], Subject: p.Subject, Username: p.Username, Name: p.Name,
-		Roles: p.Roles, Scope: p.Scope.Strings(), AccessExpiresAt: p.Expires, CreatedAt: now, LastSeenAt: now}
+		Roles: p.Roles, Scope: p.Scope.Strings(), Tenant: p.Tenant, AccessExpiresAt: p.Expires, CreatedAt: now, LastSeenAt: now}
 	if s.Sealed, s.SealNonce, err = a.seal(cookie, sealedTokens{Refresh: tok.RefreshToken, ID: rawID}); err == nil {
 		err = a.sessions.CreateSession(ctx, s)
 	}
@@ -482,7 +498,8 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 					idHint = t.ID
 				}
 				_ = a.sessions.DeleteSession(r.Context(), h[:])
-				a.Record(r.Context(), r, &Principal{Subject: s.Subject, Username: s.Username}, "auth.logout", "", store.OutcomeOK, nil)
+				a.Record(r.Context(), r, &Principal{Subject: s.Subject, Username: s.Username, Tenant: s.Tenant}, "auth.logout", "",
+					store.OutcomeOK, nil)
 			}
 		}
 	}
@@ -506,8 +523,9 @@ func (a *Auth) clearSessionCookie(w http.ResponseWriter) { a.clearCookie(w, Sess
 
 // ---- guard (REQ-013-1, -4, -6) ----
 
-// Guard authenticates the request, checks CSRF for cookie-authenticated state changes and
-// requires perm, then calls h with the principal in the context.
+// Guard authenticates the request, checks CSRF for cookie-authenticated state changes, resolves
+// the tenant (REQ-017-6) and requires perm, then calls h with the principal and the tenant
+// (store.WithTenant) in the context.
 func (a *Auth) Guard(perm Permission, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, err := a.Authenticate(w, r)
@@ -527,12 +545,29 @@ func (a *Auth) Guard(perm Permission, h http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "reason": "cross-origin request"})
 			return
 		}
+		tenant, err := a.resolveTenant(r.Context(), p, strings.TrimSpace(r.Header.Get(TenantHeader)), perm != TenantsAdmin)
+		var refusal tenantRefusal
+		if errors.As(err, &refusal) {
+			ctx := r.Context()
+			if refusal == errTenantDisabled {
+				ctx = store.WithTenant(ctx, p.Tenant) // recorded in the disabled tenant's own log
+			}
+			a.Record(ctx, r, p, "access.denied", resource, store.OutcomeDenied, map[string]string{"reason": string(refusal)})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "reason": string(refusal)})
+			return
+		}
+		if err != nil {
+			a.log.Error("tenant lookup", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		ctx := store.WithTenant(r.Context(), tenant)
 		if !p.Can(perm) {
-			a.Record(r.Context(), r, p, "access.denied", resource, store.OutcomeDenied, map[string]string{"missing": string(perm)})
+			a.Record(ctx, r, p, "access.denied", resource, store.OutcomeDenied, map[string]string{"missing": string(perm)})
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "missing": string(perm)})
 			return
 		}
-		h.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
+		h.ServeHTTP(w, r.WithContext(WithPrincipal(ctx, p)))
 	})
 }
 
@@ -570,13 +605,30 @@ func ClientIP(r *http.Request) string {
 
 // Record writes an audit record for principal p (nil: anonymous). Details must never hold
 // passwords, tokens or stream credentials. A failed write is logged at ERROR and returned.
+// The record goes to the log of the tenant bound to ctx, else of p's own tenant; a principal
+// acting in a tenant not its own is recorded with details.acting_from (REQ-017-8).
 func (a *Auth) Record(ctx context.Context, r *http.Request, p *Principal, action, resource, outcome string, details any) error {
-	rec := store.AuditRecord{ActorSub: "anonymous", Action: action, Resource: resource, Outcome: outcome, ClientIP: ClientIP(r)}
+	rec := store.AuditRecord{ActorSub: "anonymous", Action: action, Resource: resource, Outcome: outcome, ClientIP: ClientIP(r),
+		TenantID: store.TenantFrom(ctx)}
 	if p != nil {
 		rec.ActorSub, rec.ActorName = p.Subject, p.Display()
+		if rec.TenantID == "" {
+			rec.TenantID = p.Tenant
+		}
 	}
 	if details != nil {
 		b, err := json.Marshal(details)
+		if err != nil {
+			return err
+		}
+		rec.Details = b
+	}
+	if p != nil && rec.TenantID != "" && p.Tenant != rec.TenantID {
+		from := p.Tenant
+		if from == "" {
+			from = "platform"
+		}
+		b, err := withDetail(rec.Details, "acting_from", from)
 		if err != nil {
 			return err
 		}
@@ -592,6 +644,18 @@ func (a *Auth) Record(ctx context.Context, r *http.Request, p *Principal, action
 		return err
 	}
 	return nil
+}
+
+// withDetail adds key to a JSON object of details (empty: a new object).
+func withDetail(details json.RawMessage, key string, v any) (json.RawMessage, error) {
+	m := map[string]any{}
+	if len(details) > 0 && string(details) != "null" {
+		if err := json.Unmarshal(details, &m); err != nil {
+			return nil, fmt.Errorf("audit details must be an object: %w", err)
+		}
+	}
+	m[key] = v
+	return json.Marshal(m)
 }
 
 // ---- background ----

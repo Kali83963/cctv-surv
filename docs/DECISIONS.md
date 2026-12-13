@@ -241,3 +241,21 @@ Format: context → decision → consequences. Never delete an entry. Supersede 
   - Calibrations and history stay valid across plan changes.
   - A badly drawn plan cannot shift existing data; it can only be refitted.
   - A floor whose drawing is larger than its grid needs a new floor (or a later re-grid spec).
+
+## ADR-021: Tenancy, the React web app and recorded-footage analysis come forward for the NED University pilot
+- **Date:** 2026-12-13 · **Status:** Accepted (SPEC-017, SPEC-018, SPEC-019)
+- **Context:**
+  - The first real customer is NED University of Engineering & Technology, Karachi. It has its own staff, cameras and footage, and further campuses or customers will follow. The roadmap had multi-tenancy in M5 and file import of recorded footage in M3.
+  - NED supplied about 25 GB of recorded footage (54 MP4 files from 12 camera sources: 8 `NED-KHI-P*` exports and 4 Tiandy channels). The fastest way to show value is to analyse that footage before live cameras are connected.
+  - The prototype UI (vanilla JS, ADR-005) cannot carry a campus map, per-tenant administration and footage review. The architecture plan already names React, MapLibre GL and deck.gl.
+  - OpenStreetMap is the only campus map available; it maps 13 of NED's buildings.
+- **Decision:**
+  - **Tenancy (SPEC-017):** a `tenants` table and `tenant_id` on every configuration table, enforced by Postgres row-level security for the API's database role. Analytics rows are reached only through a floor or job the tenant owns. The user's tenant is a Keycloak claim (`cv_tenant`); a platform-admin role manages tenants. NATS accounts per tenant stay in M5.
+  - **Web app (SPEC-018):** React + TypeScript + Vite, built to static files inside Docker and served by the api-gateway. Next.js is not used: there is no server rendering need, and a second server process would add a runtime and a second auth path. MapLibre GL draws vector data only (no tile server, offline). deck.gl draws heatmaps. The prototype UI stays at `/classic/` until the new app reaches parity, then it is removed.
+  - **Campus map (SPEC-019):** each site gets a WGS84 origin. Outdoor geometry is stored in site metres (an equirectangular projection about the origin; error under 1 cm across 1 km). Each building's floors are placed into site metres by a similarity transform. OSM data is imported once into seed files, with ODbL attribution, and is then edited in the product.
+  - **Footage (SPEC-019):** footage stays where the customer keeps it, mounted read-only into the stack. The product indexes the files, runs them through the real detection pipeline as analysis jobs with the files' own timestamps, and serves playback to authorised roles with an audit record. It does not copy the files.
+- **Consequences:**
+  - The store changes everywhere: every query runs on a connection that carries the tenant. Background services use a separate role that bypasses RLS.
+  - Global text ids stay, so an id taken in another tenant is refused (409). Ids should carry a tenant prefix (`ned-…`).
+  - M3's file-import item is partly done; scheduled pulls from NVRs and SD cards remain in M3.
+  - New build dependency: Node.js and npm packages, in a Docker build stage only.

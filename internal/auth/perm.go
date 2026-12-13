@@ -22,10 +22,12 @@ const (
 	VideoView      Permission = "video:view"
 	ConfigWrite    Permission = "config:write"
 	AuditRead      Permission = "audit:read"
+	// TenantsAdmin manages tenants (SPEC-017 REQ-017-1). Its routes need no tenant of their own.
+	TenantsAdmin Permission = "tenants:admin"
 )
 
 // AllPermissions lists every permission a route may require.
-var AllPermissions = []Permission{Authenticated, AggregatesRead, LiveRead, VideoView, ConfigWrite, AuditRead}
+var AllPermissions = []Permission{Authenticated, AggregatesRead, LiveRead, VideoView, ConfigWrite, AuditRead, TenantsAdmin}
 
 // Roles (the client roles of the campus-vision client in the identity provider).
 const (
@@ -33,10 +35,16 @@ const (
 	RoleOperator = "operator"
 	RoleSecurity = "security"
 	RoleAdmin    = "admin"
+	// RolePlatformAdmin manages tenants and may act in any tenant through TenantHeader
+	// (SPEC-017 D3). It grants nothing inside a tenant: the tenant roles above still apply.
+	RolePlatformAdmin = "platform-admin"
 )
 
-// AllRoles in ascending privilege.
-var AllRoles = []string{RoleViewer, RoleOperator, RoleSecurity, RoleAdmin}
+// AllRoles in ascending privilege; the platform role last.
+var AllRoles = []string{RoleViewer, RoleOperator, RoleSecurity, RoleAdmin, RolePlatformAdmin}
+
+// TenantHeader names the tenant a platform admin acts in (SPEC-017 REQ-017-6).
+const TenantHeader = "X-CV-Tenant"
 
 // RolePermissions is the matrix of SPEC-013 D4.
 var RolePermissions = map[string][]Permission{
@@ -44,6 +52,8 @@ var RolePermissions = map[string][]Permission{
 	RoleOperator: {AggregatesRead, LiveRead},
 	RoleSecurity: {AggregatesRead, LiveRead, VideoView},
 	RoleAdmin:    {AggregatesRead, LiveRead, VideoView, ConfigWrite, AuditRead},
+	// SPEC-017
+	RolePlatformAdmin: {TenantsAdmin},
 }
 
 // Principal is an authenticated caller.
@@ -52,6 +62,7 @@ type Principal struct {
 	Username string    `json:"username"`
 	Name     string    `json:"name"`
 	Roles    []string  `json:"roles"`
+	Tenant   string    `json:"tenant"` // the cv_tenant claim: the user's own tenant, or "" (SPEC-017)
 	Scope    Scope     `json:"-"`
 	Expires  time.Time `json:"-"`      // when the credentials must be re-checked (access-token expiry)
 	Method   string    `json:"method"` // "session", "bearer" or "off"
@@ -70,6 +81,11 @@ func (p *Principal) Display() string {
 		return p.Username
 	}
 	return p.Subject
+}
+
+// PlatformAdmin reports whether the principal holds the platform-admin role (SPEC-017 D3).
+func (p *Principal) PlatformAdmin() bool {
+	return p != nil && slices.Contains(p.Roles, RolePlatformAdmin)
 }
 
 // Permissions returns the principal's permissions, sorted.

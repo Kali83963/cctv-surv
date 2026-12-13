@@ -51,6 +51,7 @@ type detectEnv struct {
 // detectTarget is a real camera's pipeline and the context its events need.
 type detectTarget struct {
 	siteID, floorID string
+	tenantID        string
 	cam             *pipeline.Camera
 	imageW, imageH  int     // calibrated image size: detector boxes are returned in this space
 	fps             float64 // analytics frames per second
@@ -446,7 +447,9 @@ func (g *ingest) inferLoop(ctx context.Context, id string, tgt detectTarget, lat
 		st.inferred.Add(1)
 		st.dets.Add(int64(len(dets)))
 		out := tgt.cam.Observe(img.PTS, dets)
-		if err := g.det.publish(ctx, pipeline.Batch(tgt.siteID, tgt.floorID, id, img.PTS, "", out)); err != nil && ctx.Err() == nil {
+		b := pipeline.Batch(tgt.siteID, tgt.floorID, id, img.PTS, "", out)
+		b.TenantID = tgt.tenantID
+		if err := g.det.publish(ctx, b); err != nil && ctx.Err() == nil {
 			slog.Warn("publish", "camera", id, "err", err)
 		}
 	}

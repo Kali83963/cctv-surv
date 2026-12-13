@@ -41,6 +41,8 @@ message DetectionBatch {
   // Replay job ID; empty for live.
   string job_id = 6;
   repeated Detection detections = 7;
+  // Tenant owning the floor (SPEC-017 REQ-017-9); empty from older producers.
+  string tenant_id = 8;
 }
 
 // ControlKind is the kind of a control message.
@@ -59,4 +61,6 @@ message Control {
   string job_id = 5;
   int64 from_ms = 6;
   int64 to_ms = 7;
+  // Tenant owning the floor (SPEC-017 REQ-017-9).
+  string tenant_id = 8;
 }

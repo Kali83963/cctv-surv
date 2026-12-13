@@ -142,7 +142,8 @@ func newFixture(t *testing.T) *fixture {
 }
 
 func user(roles ...string) *authtest.User {
-	return &authtest.User{Subject: "sub-" + roles[0], Username: roles[0] + "-user", Name: "Test " + roles[0], Roles: roles, Scope: []string{"*"}}
+	return &authtest.User{Subject: "sub-" + roles[0], Username: roles[0] + "-user", Name: "Test " + roles[0], Roles: roles, Scope: []string{"*"},
+		Tenant: "demo"}
 }
 
 func newReq(method, target string) *http.Request {

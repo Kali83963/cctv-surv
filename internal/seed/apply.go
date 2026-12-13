@@ -2,6 +2,7 @@ package seed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -11,8 +12,24 @@ import (
 )
 
 // Apply upserts everything in f (idempotent). Floors, walls and zones go through the same
-// validation and transaction as the floor editor. REQ-001-6, REQ-016-12
+// validation and transaction as the floor editor. st is a system connection; the file's tenant
+// is created when missing and every row is written in it. A site that belongs to another
+// tenant is refused. REQ-001-6, REQ-016-12, REQ-017-10
 func Apply(ctx context.Context, st *store.Store, f *File) error {
+	tenant := DefaultTenant
+	if f.Tenant != nil {
+		tenant = *f.Tenant
+	}
+	if err := st.EnsureTenant(ctx, store.Tenant{ID: tenant.ID, Name: tenant.Name, Timezone: tenant.Timezone}); err != nil {
+		return fmt.Errorf("tenant: %w", err)
+	}
+	switch owner, err := st.SiteTenant(ctx, f.Site.ID); {
+	case err == nil && owner != tenant.ID:
+		return fmt.Errorf("site %s belongs to tenant %s, not %s", f.Site.ID, owner, tenant.ID)
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		return fmt.Errorf("site: %w", err)
+	}
+	ctx = store.WithTenant(ctx, tenant.ID)
 	svc := mapsvc.New(st)
 	floors := mapsvc.NewFloors(st, svc)
 	if err := floors.UpsertSite(ctx, f.Site.ID, f.Site.Name, f.Site.Timezone); err != nil {

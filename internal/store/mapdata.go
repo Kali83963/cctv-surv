@@ -39,6 +39,7 @@ type Floor struct {
 	ID         string          `json:"id"`
 	BuildingID string          `json:"building_id"`
 	SiteID     string          `json:"site_id"`
+	TenantID   string          `json:"tenant_id"` // SPEC-017
 	Name       string          `json:"name"`
 	Level      int             `json:"level"`
 	OriginX    float64         `json:"origin_x"`
@@ -281,14 +282,26 @@ func (s *Store) StaleFOVCameras(ctx context.Context) ([]string, error) {
 }
 
 // ConfigVersion fingerprints the configuration the services run on: it changes whenever a camera
-// is added, removed or updated, or a floor's grid, walls or zones change. The vision-worker and
-// the analytics-aggregator poll it to reload. REQ-012-5, REQ-016-8
+// is added, removed or updated, a floor's grid, walls or zones change, or a tenant is disabled or
+// enabled. The vision-worker and the analytics-aggregator poll it to reload. REQ-012-5,
+// REQ-016-8, REQ-017-1
 func (s *Store) ConfigVersion(ctx context.Context) (string, error) {
 	var v string
 	err := s.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM cameras)::text || '/' ||
 		COALESCE((SELECT max(updated_at) FROM cameras)::text, '') || '/' ||
-		(SELECT count(*) FROM floors)::text || '/' || COALESCE((SELECT max(updated_at) FROM floors)::text, '')`).Scan(&v)
+		(SELECT count(*) FROM floors)::text || '/' || COALESCE((SELECT max(updated_at) FROM floors)::text, '') || '/' ||
+		COALESCE((SELECT string_agg(id, ',' ORDER BY id) FROM tenants WHERE disabled_at IS NULL), '')`).Scan(&v)
 	return v, err
+}
+
+// ActiveFloorIDs returns the floors of enabled tenants: the ones the workers process. REQ-017-1
+func (s *Store) ActiveFloorIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT f.id FROM floors f JOIN tenants t ON t.id = f.tenant_id
+		WHERE t.disabled_at IS NULL ORDER BY f.id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // ---- reads ----
@@ -341,9 +354,10 @@ func (s *Store) ListFloorIDs(ctx context.Context) ([]string, error) {
 func (s *Store) GetFloor(ctx context.Context, id string) (*Floor, error) {
 	var f Floor
 	err := s.Pool.QueryRow(ctx, `SELECT f.id, f.building_id, b.site_id, f.name, f.level, f.origin_x, f.origin_y,
-			f.width_m, f.height_m, f.cell_m, COALESCE(ST_AsGeoJSON(f.walls),'null'), COALESCE(ST_AsGeoJSON(f.walkable),'null'), f.version
+			f.width_m, f.height_m, f.cell_m, COALESCE(ST_AsGeoJSON(f.walls),'null'), COALESCE(ST_AsGeoJSON(f.walkable),'null'), f.version, f.tenant_id
 		FROM floors f JOIN buildings b ON b.id = f.building_id WHERE f.id=$1`, id).
-		Scan(&f.ID, &f.BuildingID, &f.SiteID, &f.Name, &f.Level, &f.OriginX, &f.OriginY, &f.WidthM, &f.HeightM, &f.CellM, &f.Walls, &f.Walkable, &f.Version)
+		Scan(&f.ID, &f.BuildingID, &f.SiteID, &f.Name, &f.Level, &f.OriginX, &f.OriginY, &f.WidthM, &f.HeightM, &f.CellM, &f.Walls,
+			&f.Walkable, &f.Version, &f.TenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

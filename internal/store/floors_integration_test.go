@@ -24,7 +24,7 @@ import (
 // a zone edit; a zone id cannot move floors; the grid is fixed once the floor has data.
 func TestFloorGeometryStore(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
+	ctx := store.WithTenant(context.Background(), "demo") // SPEC-017: new sites need a tenant
 	sfx := fmt.Sprintf("%d", time.Now().UnixNano())
 	site, bld, f1, f2 := "it-site-"+sfx, "it-bld-"+sfx, "it-f1-"+sfx, "it-f2-"+sfx
 	t.Cleanup(func() {
@@ -131,7 +131,7 @@ func TestFloorGeometryStore(t *testing.T) {
 // the transform; a new upload resets it.
 func TestFloorPlanStore(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
+	ctx := store.WithTenant(context.Background(), "demo") // SPEC-017: new sites need a tenant
 	sfx := fmt.Sprintf("%d", time.Now().UnixNano())
 	site, bld, fl := "it-site-"+sfx, "it-bld-"+sfx, "it-f-"+sfx
 	t.Cleanup(func() { _, _ = st.Pool.Exec(context.Background(), `DELETE FROM sites WHERE id=$1`, site) })
@@ -186,7 +186,7 @@ func TestFloorPlanStore(t *testing.T) {
 // applying it again changes nothing but the version.
 func TestSeedRoundTrip(t *testing.T) {
 	st := openStore(t)
-	ctx := context.Background()
+	ctx := store.WithTenant(context.Background(), "demo") // SPEC-017: new sites need a tenant
 	file, err := seed.Load("../../deploy/seed/demo-campus.json")
 	if err != nil {
 		t.Fatal(err)

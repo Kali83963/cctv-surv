@@ -33,17 +33,25 @@ func main() {
 	webDir := config.Env("WEB_DIR", "web")
 	seedFile := config.Env("SEED_FILE", "")
 
-	st, err := openStore(ctx, cfg.DatabaseURL)
+	// SPEC-017 D2: the system connection (SYSTEM_DATABASE_URL) migrates, seeds, keeps sessions
+	// and the audit log, and serves the relay sync across tenants. Requests run on DATABASE_URL
+	// as DB_APP_ROLE (cv_app), which row-level security limits to the request's tenant.
+	sys, err := openStore(ctx, config.Env("SYSTEM_DATABASE_URL", cfg.DatabaseURL), "")
 	if err != nil {
 		fatal("postgres", err)
 	}
-	defer st.Close()
-	if err := st.Migrate(ctx); err != nil {
+	defer sys.Close()
+	if err := sys.Migrate(ctx); err != nil {
 		fatal("migrate", err)
 	}
 	if seedFile != "" {
-		seedIfEmpty(ctx, st, seedFile)
+		seedIfEmpty(ctx, sys, seedFile)
 	}
+	st, err := openStore(ctx, cfg.DatabaseURL, config.Env("DB_APP_ROLE", store.AppRole))
+	if err != nil {
+		fatal("postgres (app role)", err)
+	}
+	defer st.Close()
 
 	hub := newHub()
 	nc, _, err := bus.Connect(cfg.NATSURL, "api-gateway")
@@ -69,16 +77,17 @@ func main() {
 	if err != nil {
 		fatal("auth config", err)
 	}
-	if err := st.SetAuditRetention(ctx, acfg.AuditRetention); err != nil {
+	if err := sys.SetAuditRetention(ctx, acfg.AuditRetention); err != nil {
 		fatal("audit retention", err)
 	}
-	au := auth.NewOff(acfg, st)
+	au := auth.NewOff(acfg, sys)
 	if acfg.Mode == auth.ModeOIDC {
-		if au, err = connectAuth(ctx, acfg, st, box); err != nil {
+		if au, err = connectAuth(ctx, acfg, sys, box); err != nil {
 			fatal("oidc", err)
 		}
 		slog.Info("authentication: OIDC", "issuer", acfg.Issuer, "client", acfg.ClientID, "public_url", acfg.PublicURL)
 	}
+	au.UseTenants(sys)
 	go au.Run(ctx)
 	retention, err := strconv.Atoi(config.Env("RECORDING_RETENTION_DAYS", "14"))
 	if err != nil || retention < 1 || retention > 365 {
@@ -88,17 +97,18 @@ func main() {
 	if err != nil {
 		fatal("config", err)
 	}
-	api := &API{st: st, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention,
+	api := &API{st: st, tenants: sys, svc: mapsvc.New(st).WithSecrets(box), hub: hub, snap: nc, auth: au, retentionDays: retention,
 		detectorPx: detectorPx}
 	api.floors = mapsvc.NewFloors(st, api.svc)
-	// FOVs stored under older rules (before wall occlusion) are recomputed once. REQ-015-3
-	if n, err := api.svc.RecomputeStale(ctx); err != nil {
+	// FOVs stored under older rules (before wall occlusion) are recomputed once, for every
+	// tenant (system connection). REQ-015-3
+	if n, err := mapsvc.New(sys).WithSecrets(box).RecomputeStale(ctx); err != nil {
 		slog.Error("recompute FOVs", "err", err, "cameras_done", n)
 	} else if n > 0 {
 		slog.Info("recomputed camera FOVs under the current rules", "cameras", n, "fov_version", store.FOVVersion)
 	}
 	if relayAPI := config.Env("RELAY_API_URL", "http://localhost:9997"); relayAPI != "off" {
-		api.relay = newRelaySyncer(st, relayAPI, box)
+		api.relay = newRelaySyncer(sys, relayAPI, box)
 		go api.relay.run(ctx)
 	}
 	mux := http.NewServeMux()
@@ -145,11 +155,11 @@ func connectAuth(ctx context.Context, cfg auth.Config, st *store.Store, box *sec
 	return nil, lastErr
 }
 
-// openStore retries while Postgres is starting.
-func openStore(ctx context.Context, dsn string) (*store.Store, error) {
+// openStore retries while Postgres is starting. role, if set, is the role the connections run as.
+func openStore(ctx context.Context, dsn, role string) (*store.Store, error) {
 	var lastErr error
 	for i := 0; i < 30; i++ {
-		st, err := store.Open(ctx, dsn)
+		st, err := store.OpenApp(ctx, dsn, role)
 		if err == nil {
 			return st, nil
 		}

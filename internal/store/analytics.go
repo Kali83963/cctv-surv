@@ -110,18 +110,19 @@ type Heatmap struct {
 	Cells   []HeatCell `json:"cells"`
 }
 
-// GetHeatmap aggregates cell occupancy over [from, to).
+// GetHeatmap aggregates cell occupancy over [from, to). The floor must be visible in the same
+// query: the analytics tables have no tenant, the floors table does (SPEC-017 D4, REQ-017-5).
 // occupancy = mean people per cell; dwell = person-seconds; flow = mean velocity.
 func (s *Store) GetHeatmap(ctx context.Context, floorID, jobID, metric string, from, to time.Time, cellM float64) (*Heatmap, error) {
 	hm := &Heatmap{FloorID: floorID, Metric: metric, From: from, To: to, JobID: jobID, CellM: cellM, Tier: "1s", Cells: []HeatCell{}}
 	occQ := `SELECT ix, iy, sum(count)::float8, sum(vx_sum)::float8, sum(vy_sum)::float8 FROM occupancy_1s
-		WHERE floor_id=$1 AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY ix, iy`
-	frQ := `SELECT count(*) FROM floor_frames_1s WHERE floor_id=$1 AND job_id=$2 AND ts >= $3 AND ts < $4`
+		WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY ix, iy`
+	frQ := `SELECT count(*) FROM floor_frames_1s WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND ts >= $3 AND ts < $4`
 	if to.Sub(from) > RollupThreshold {
 		hm.Tier = "1m"
 		occQ = `SELECT ix, iy, sum(count_sum)::float8, sum(vx_sum)::float8, sum(vy_sum)::float8 FROM occupancy_1m
-			WHERE floor_id=$1 AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY ix, iy`
-		frQ = `SELECT COALESCE(sum(frames),0)::bigint FROM floor_frames_1m WHERE floor_id=$1 AND job_id=$2 AND bucket >= $3 AND bucket < $4`
+			WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY ix, iy`
+		frQ = `SELECT COALESCE(sum(frames),0)::bigint FROM floor_frames_1m WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND bucket >= $3 AND bucket < $4`
 	}
 	if err := s.Pool.QueryRow(ctx, frQ, floorID, jobID, from, to).Scan(&hm.Frames); err != nil {
 		return nil, err
@@ -179,22 +180,23 @@ type TimeSeries struct {
 	Zones   map[string][]SeriesPoint `json:"zones"`
 }
 
-// GetTimeSeries returns average total and per-zone occupancy per bucket.
+// GetTimeSeries returns average total and per-zone occupancy per bucket, for a visible floor
+// only (REQ-017-5).
 func (s *Store) GetTimeSeries(ctx context.Context, floorID, jobID string, from, to time.Time, stepS int) (*TimeSeries, error) {
 	ts := &TimeSeries{FloorID: floorID, StepS: stepS, Tier: "1s", Total: []SeriesPoint{}, Zones: map[string][]SeriesPoint{}}
 	totQ := `SELECT time_bucket(make_interval(secs => $5), ts) AS b, avg(total)::float8 FROM floor_frames_1s
-		WHERE floor_id=$1 AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY b ORDER BY b`
+		WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY b ORDER BY b`
 	zQ := `SELECT time_bucket(make_interval(secs => $5), ts) AS b, zone_id, avg(count)::float8 FROM zone_occupancy_1s
-		WHERE floor_id=$1 AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY b, zone_id ORDER BY b`
+		WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND ts >= $3 AND ts < $4 GROUP BY b, zone_id ORDER BY b`
 	if to.Sub(from) > RollupThreshold {
 		ts.Tier = "1m"
 		if stepS < 60 {
 			stepS, ts.StepS = 60, 60
 		}
 		totQ = `SELECT time_bucket(make_interval(secs => $5), bucket) AS b, (sum(total_sum)/NULLIF(sum(frames),0))::float8
-			FROM floor_frames_1m WHERE floor_id=$1 AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY b ORDER BY b`
+			FROM floor_frames_1m WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY b ORDER BY b`
 		zQ = `SELECT time_bucket(make_interval(secs => $5), bucket) AS b, zone_id, (sum(count_sum)/NULLIF(sum(samples),0))::float8
-			FROM zone_occupancy_1m WHERE floor_id=$1 AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY b, zone_id ORDER BY b`
+			FROM zone_occupancy_1m WHERE floor_id=$1 AND EXISTS (SELECT 1 FROM floors fo WHERE fo.id=$1) AND job_id=$2 AND bucket >= $3 AND bucket < $4 GROUP BY b, zone_id ORDER BY b`
 	}
 	step := float64(stepS)
 	rows, err := s.Pool.Query(ctx, totQ, floorID, jobID, from, to, step)

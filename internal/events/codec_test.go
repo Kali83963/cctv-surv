@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -97,5 +98,40 @@ func TestDecodeAcceptsLegacyJSON(t *testing.T) {
 	}
 	if _, err := ParseFormat("xml"); err == nil {
 		t.Fatal("ParseFormat accepted xml")
+	}
+}
+
+// REQ-017-9: the tenant survives protobuf and JSON round trips; messages without it (older
+// producers) still decode, with an empty tenant.
+func TestTenantIDRoundTrip(t *testing.T) {
+	b := typicalBatch()
+	b.TenantID = "ned"
+	for _, f := range []Format{FormatProto, FormatJSON} {
+		data, err := EncodeBatch(b, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DecodeBatch(f.ContentType(), data)
+		if err != nil || got.TenantID != "ned" || !reflect.DeepEqual(got, b) {
+			t.Fatalf("%s batch: %+v %v", f, got.TenantID, err)
+		}
+	}
+	c := Control{V: SchemaVersion, Kind: ControlJobEnd, FloorID: "f", JobID: "j", TenantID: "ned"}
+	for _, f := range []Format{FormatProto, FormatJSON} {
+		data, _ := EncodeControl(c, f)
+		if got, err := DecodeControl(f.ContentType(), data); err != nil || got != c {
+			t.Fatalf("%s control: %+v %v", f, got, err)
+		}
+	}
+	old := []byte(`{"v":1,"site_id":"s","floor_id":"f","camera_id":"c","ts_ms":5,"detections":[]}`)
+	if got, err := DecodeBatch("", old); err != nil || got.TenantID != "" || got.CameraID != "c" {
+		t.Fatalf("JSON without tenant_id: %+v %v", got, err)
+	}
+	pb, _ := EncodeBatch(DetectionBatch{V: 1, SiteID: "s", FloorID: "f", CameraID: "c", Detections: []Detection{}}, FormatProto)
+	if got, err := DecodeBatch(ContentTypeProto, pb); err != nil || got.TenantID != "" {
+		t.Fatalf("protobuf without tenant_id: %+v %v", got, err)
+	}
+	if js, _ := EncodeBatch(DetectionBatch{V: 1}, FormatJSON); strings.Contains(string(js), "tenant_id") {
+		t.Fatalf("an empty tenant is omitted from JSON: %s", js)
 	}
 }

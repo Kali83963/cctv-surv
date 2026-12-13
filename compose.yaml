@@ -4,7 +4,12 @@
 name: campusvision
 
 x-appenv: &appenv
+  # SPEC-017 D2: the workers and the gateway's system work (migrations, seed, sessions, audit,
+  # relay sync) use SYSTEM_DATABASE_URL; the gateway's requests use DATABASE_URL and switch to
+  # DB_APP_ROLE (cv_app, row-level security). In production give cv_app its own login.
   DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
+  SYSTEM_DATABASE_URL: postgres://postgres:cv@postgres:5432/campusvision?sslmode=disable
+  DB_APP_ROLE: cv_app
   SEED_FILE: /deploy/seed/demo-campus.json
   NATS_URL: nats://nats:4222
   # Camera credential key (ADR-011); the gateway also seals session tokens with it (SPEC-013).
