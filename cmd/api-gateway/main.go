@@ -113,7 +113,7 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	api.routes(mux)
-	mux.Handle("GET /", http.FileServer(http.Dir(webDir)))
+	mux.Handle("GET /", spaHandler(webDir)) // SPEC-018 REQ-018-11
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

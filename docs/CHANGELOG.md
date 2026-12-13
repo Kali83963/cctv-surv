@@ -5,6 +5,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 8601.
 
 ## [Unreleased]
 
+### 2026-12-14: M2.6 React web app (SPEC-018, ADR-021)
+
+#### Added
+- `webapp/`: a React 19 + TypeScript + Vite single-page app, built in a Docker stage and served by the gateway at `/` (REQ-018-1, REQ-018-11).
+- Shell (REQ-018-1):
+  - Top bar with tenant, site switcher, user and sign-out.
+  - Navigation filtered by permission.
+  - Deep links, and a sign-in round trip on 401.
+  - Platform admins can act in another tenant (`X-CV-Tenant`).
+- Floor view on MapLibre + deck.gl (REQ-018-3):
+  - Every classic layer.
+  - Live and history modes, presets, a job selector, a time slider and a tooltip.
+  - Zone states with icon and label, and a chart with a table view.
+  - Coverage with quality bands and suggested ranges.
+- Cameras (REQ-018-4):
+  - A table filtered by site, floor and state.
+  - The camera page: health, snapshot, recording timeline with mode and retention, calibration.
+  - Add camera: ONVIF discovery, then probe, then place on the map. The password field is cleared after use.
+- Calibration studio (REQ-018-5) and floor editor (REQ-018-6), ported from the prototype.
+- Analytics job list (REQ-018-7, part).
+- Admin pages: audit log, tenants and sites (REQ-018-8).
+- Gateway SPA fallback (`cmd/api-gateway/spa.go`, REQ-018-11): it never shadows `/v1/*` or `/auth/*`, and hashed assets are cached as immutable.
+- Tests (REQ-018-10, REQ-018-11): 37 Vitest tests and `TestSPAFallback`.
+
+#### Changed
+- The prototype UI moved to `/classic/` (D5) and stays there until parity is confirmed (REQ-018-9).
+- `Dockerfile`: a new `webapp` stage.
+- `.dockerignore` and `.gitignore` exclude `webapp/node_modules` and `webapp/dist`.
+
 ### 2026-12-13: M2.5 Multi-tenancy (SPEC-017, ADR-021)
 
 #### Added

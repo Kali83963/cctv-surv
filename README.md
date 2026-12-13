@@ -252,6 +252,23 @@ Admins edit a floor at `floor.html` (the **Edit floor** link on the map):
 
 The floor frame never moves: the plan is fitted into it. A floor's grid (origin, size, cell) cannot change once it has analytics data, so heatmaps stay comparable.
 
+## Web app (SPEC-018)
+
+The gateway image serves the React app at `/` (http://localhost:8080). The prototype UI stays at `/classic/` until parity.
+
+To develop with hot reload, run Vite in Docker. It proxies `/v1`, `/auth` and `/classic` to the gateway on the host:
+
+```
+cd webapp
+docker run --rm -it -p 5173:5173 -v "$(pwd -W):/app" -w /app -e GATEWAY=http://host.docker.internal:8080 node:22-alpine sh -c 'npm ci && npx vite --host'
+```
+
+Checks (strict TypeScript, ESLint, Vitest, build):
+
+```
+docker run --rm -v "$(pwd -W):/app" -w /app node:22-alpine sh -c 'npm ci && npm run check'
+```
+
 ## Testing without a local Go toolchain
 
 If the host cannot run the Go compiler (e.g. Windows Smart App Control), use a container:

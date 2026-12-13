@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Approved |
+| Status | Implemented (REQ-018-2, REQ-018-7 and the campus/footage parts of REQ-018-5 and REQ-018-6 ship with SPEC-019) |
 | Milestone | M2.6 |
 | Owner | |
-| Revisions | 2026-12-13 r1: initial draft; approved 2026-12-13 |
+| Revisions | 2026-12-13 r1: initial draft; approved 2026-12-13 · 2026-12-14 r2: implemented; the parts that need SPEC-019's data (campus map, footage, campus editor level, footage-frame calibration) are delivered with SPEC-019 |
 
 ## 1. Context
 - The prototype UI (`web/`, vanilla JS, ADR-005) has grown to three pages: the map, the calibration studio and the floor editor. It has no routing, no shared components and no campus view.
@@ -86,3 +86,86 @@
 - Online base maps and satellite imagery (ADR-021; a later spec can add a tile source).
 
 ## 6. Implementation notes
+
+Implemented 2026-12-14 on branch `m2-webapp`.
+
+### What was built
+- `webapp/`: React 19, TypeScript (strict), Vite 8, React Router 8, TanStack Query 5, MapLibre GL 6 and deck.gl 9.4.
+- Routes:
+  - `/campus` and `/footage` are placeholders until SPEC-019.
+  - Floors: `/floors` and `/floors/:floorId`.
+  - Cameras: `/cameras`, `/cameras/new` and `/cameras/:cameraId`.
+  - Editors: `/calibrate/:cameraId` and `/editor/:floorId`.
+  - `/analytics`.
+  - Admin: `/admin`, `/admin/audit`, `/admin/tenants` and `/admin/sites`.
+  - The map, editor, studio and camera pages are lazy-loaded.
+- API client (`src/api/client.ts`):
+  - It uses the session cookie.
+  - A 401 on a page load goes to `/auth/login?return=<current URL>`.
+  - A platform admin's acting tenant is sent as `X-CV-Tenant` and kept in `sessionStorage`.
+  - Switching tenant resets every cached query.
+  - Live frames are read as SSE over `fetch`, so the tenant header and the 401 handling apply; it reconnects after 3 s.
+- Gateway: `spaHandler` (`cmd/api-gateway/spa.go`).
+  - It serves `/web`, and hashed `/assets/` are immutable for a year.
+  - Unknown paths without an extension get `index.html` (`no-cache`).
+  - `/v1/*` and `/auth/*` give a JSON 404 and are never shadowed.
+  - `/classic/` serves the prototype UI.
+
+### Parity checklist (REQ-018-9)
+| Classic feature | New place | Done |
+|---|---|---|
+| Map: floor picker | Floors → floor select | ✅ |
+| Live / history mode | Floor view, Live / History | ✅ |
+| Layers: plan, heatmap, detection quality, camera views, blind spots, zones | Floor view checkboxes | ✅ |
+| History: presets, from/to, metric, job (source), load | Floor view history bar | ✅ |
+| Time slider at the chosen step | Floor view history bar | ✅ (new) |
+| Tooltip with cell and zone values | Floor view map | ✅ |
+| Heat / quality legend | Below the map | ✅ |
+| Total people, zone list with state icon and label | Right column | ✅ |
+| Chart with table view | Right column, history | ✅ |
+| Coverage card: %, overlap, per zone, quality bands, suggested ranges | Right column | ✅ |
+| Camera list on the floor | Right column, links to the camera page | ✅ |
+| "Edit floor" link | Floor view toolbar | ✅ |
+| Studio: camera select, snapshot refresh | `/calibrate/:cameraId` | ✅ |
+| Studio: point pairs, pending point, dry-run fit and quality | Studio | ✅ |
+| Studio: ROI draw, undo, clear | Studio | ✅ |
+| Studio: coverage before and after, save | Studio | ✅ |
+| Editor: walls, doors with width, zones, select, delete, snap | `/editor/:floorId` | ✅ |
+| Editor: plan and FOV toggles, counts, version, conflict banner | Editor | ✅ |
+| Editor: problems list | Editor | ✅ |
+| Editor: plan upload, georeference points, RMS, preview, save | Editor | ✅ |
+| Editor: GeoJSON / DXF import with units | Editor | ✅ |
+| Signed-in user, sign-out | Top bar | ✅ |
+
+All classic features have a new place. The classic UI stays at `/classic/` until SPEC-019's browser checks pass. It is removed in a later change (D5).
+
+### Differences from the spec
+- **D4 dev dependencies.** Added `@testing-library/dom` (a peer of `@testing-library/react`), `@eslint/js`, `typescript-eslint`, `eslint-plugin-react-hooks`, `@types/react` and `@types/react-dom`. Every version is exact in `package.json` and locked.
+- **D3 map.**
+  - The style is a background only (no glyphs, so there are no font requests). deck.gl (`MapboxOverlay`) draws every layer.
+  - Labels and camera glyphs (● ▲ ■ by status) use deck's `TextLayer`.
+  - Heat, quality and blind-spot cells are rasterised to a canvas and drawn as a `BitmapLayer` with nearest filtering.
+  - FOV outlines are solid, not dashed: deck's path layer has no dash without an extension.
+  - The MapLibre worker is bundled as its own asset (`setWorkerUrl`), so there is no blob or CDN worker.
+- **Placement.** Until SPEC-019 adds a floor's placement, floors are drawn through a nominal origin (0°, 0°), with metres converted equirectangularly.
+- **REQ-018-5 and REQ-018-6 editors.** The studio and the floor editor are canvas ports, not maps: they work in image pixels and floor metres. The campus level of the editor and footage-frame calibration need SPEC-019's data and are delivered with it.
+- **REQ-018-2 campus map and REQ-018-7 footage and jobs.** These are delivered with SPEC-019. `/campus` shows the site's buildings and floors as cards. `/analytics` already lists jobs with status, progress and errors, and opens a finished job's floor history.
+- **REQ-018-10 bundle.**
+  - The initial JS is 101 kB gzipped (326 kB raw).
+  - The lazy map chunk (MapLibre + deck.gl) is 562 kB gzipped.
+  - The MapLibre worker is a 525 kB asset.
+- **Tests.**
+  - Vitest has 37 tests in 6 files: the client (401, tenant header, SSE parse), WGS84 and site-metre transforms, heat binning, geometry (snap, door cut, polygon checks), homography, and route guards per permission.
+  - `TestSPAFallback` covers REQ-018-11.
+  - `go test ./...` also lists a Go package under `webapp/node_modules` (from the npm package `flatted`). It has no tests, and `.dockerignore` keeps it out of the image.
+
+### Browser checks (2026-12-14)
+| REQ | Result |
+|---|---|
+| REQ-018-1 | ✅ A deep link with a query went through the Keycloak round trip and came back to the same URL. The nav follows the role: admin sees no Tenants card; platform admin sees Tenants and the tenant select. |
+| REQ-018-3 | ✅ Demo floor `library-g`, history: coverage 66.9 %, 169 m² seen by 2+ cameras, quality bands 17 / 38 / 11 %. The suggested ranges match `/classic/`. Live totals and zone counts update. |
+| REQ-018-4 | 🟡 The table, camera page, recording timeline and snapshot work. Adding the dev relay camera end to end is still to be checked. |
+| REQ-018-5 | 🟡 The dry-run fit and the reprojected grid work. Comparing RMS with the classic studio on a saved calibration is still to be checked. |
+| REQ-018-6 | 🟡 The editor loads walls, zones and version, and the geometry tests pass. The campus level comes with SPEC-019. |
+| REQ-018-8 | ✅ Audit log, tenants (platform admin) and sites work. Switching the acting tenant to `ned` and back reloads every view. A tenant with no sites shows that message. |
+| REQ-018-11 | ✅ `TestSPAFallback`, and curl against the image. |

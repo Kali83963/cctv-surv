@@ -2,6 +2,14 @@
 #   docker build --build-arg SERVICE=api-gateway -t campusvision/api-gateway .
 #   docker build --target vision-worker -t campusvision/vision-worker .   # cgo + FFmpeg (ADR-014)
 
+# ---- web app (SPEC-018): built here, served by the api-gateway; no Node process at runtime ----
+FROM node:22-alpine AS webapp
+WORKDIR /webapp
+COPY webapp/package.json webapp/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY webapp/ ./
+RUN npm run build
+
 # ---- pure-Go services (CGO disabled, static) ----
 FROM golang:1-alpine AS build
 ARG SERVICE
@@ -37,7 +45,9 @@ ENTRYPOINT ["/app"]
 # ---- default: pure-Go services ----
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/app /app
-COPY web /web
+# The new app at /, the classic UI at /classic/ until parity (SPEC-018 D5).
+COPY --from=webapp /webapp/dist /web
+COPY web /web/classic
 COPY deploy/seed /deploy/seed
 ENV WEB_DIR=/web
 ENTRYPOINT ["/app"]
